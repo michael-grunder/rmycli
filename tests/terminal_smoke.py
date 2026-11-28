@@ -398,7 +398,7 @@ def password_prompt(socket, cancel=False):
 
 
 def tmux_history(socket, directory, redis):
-    """Check Ctrl-R and the alternate prefix with default tmux key handling."""
+    """Check Ctrl-R and safe-mode prefix actions with default tmux handling."""
     if not shutil.which("tmux"):
         print("Skipping tmux history check: tmux is not installed")
         return
@@ -456,11 +456,22 @@ def tmux_history(socket, directory, redis):
         redis("SET", "tmux-prefix:one", "1")
         text("KEYS tmux-prefix:*")
         keys("C-x")
-        expect(f"default@{socket} [Alt]❯ KEYS tmux-prefix:*")
+        expect(f"default@{socket} [Prefix]❯ KEYS tmux-prefix:*")
+        keys("s")
+        expect(f"default@{socket} [Safe]❯ KEYS tmux-prefix:*")
         keys("Enter")
         expect('"tmux-prefix:one"')
         pane = run("capture-pane", "-p", "-t", "history:0.0")
         assert '"tmux-prefix:one"' in pane.splitlines(), "expected streamed SCAN output"
+        expect(f"default@{socket} ❯")
+        keys("C-x", "S")
+        expect(f"default@{socket} [Safe:sticky]❯")
+        text("PING")
+        keys("Enter")
+        expect("PONG", f"default@{socket} [Safe:sticky]❯")
+        keys("C-x", "S")
+        text("GET safe-mode-off")
+        expect(f"default@{socket} ❯ GET safe-mode-off")
     finally:
         subprocess.run([*tmux, "kill-server"], env=env, capture_output=True, check=False)
 

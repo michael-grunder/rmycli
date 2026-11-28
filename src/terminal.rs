@@ -503,6 +503,13 @@ enum Mode {
     Disconnected,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SafeMode {
+    Off,
+    Once,
+    Sticky,
+}
+
 struct App {
     editor: Editor,
     catalog: Catalog,
@@ -519,7 +526,8 @@ struct App {
     scan: Option<Discovery>,
     listing: Option<Arc<AtomicBool>>,
     control_keys: [bool; 2],
-    alternate_pending: bool,
+    prefix_pending: bool,
+    safe_mode: SafeMode,
     jump_draft: Option<(String, usize)>,
     server_candidates: Option<Vec<String>>,
     known_servers: Vec<crate::navigation::Endpoint>,
@@ -567,7 +575,8 @@ pub fn run(session: Session, options: Options) -> io::Result<()> {
         scan: None,
         listing: None,
         control_keys: [false; 2],
-        alternate_pending: false,
+        prefix_pending: false,
+        safe_mode: SafeMode::Off,
         jump_draft: None,
         server_candidates: None,
         known_servers: Vec::new(),
@@ -671,7 +680,7 @@ fn run_app(app: &mut App) -> io::Result<()> {
                 }
                 TerminalEvent::FocusLost | TerminalEvent::FocusGained => {
                     app.control_keys = [false; 2];
-                    app.alternate_pending = false;
+                    app.prefix_pending = false;
                 }
                 TerminalEvent::Paste(text) => {
                     app.paste(&text);
@@ -1074,7 +1083,7 @@ impl App {
         }
     }
 
-    fn navigation_key(&mut self, key: KeyEvent, alternate: bool) -> bool {
+    fn prefix_key(&mut self, key: KeyEvent, prefix: bool) -> bool {
         if self.jump_draft.is_some()
             && (key.code == KeyCode::Esc
                 || (key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1083,7 +1092,23 @@ impl App {
             self.restore_jump();
             return true;
         }
-        if alternate
+        if prefix
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Char('s' | 'S'))
+        {
+            let mode = if key.code == KeyCode::Char('s') {
+                SafeMode::Once
+            } else {
+                SafeMode::Sticky
+            };
+            self.safe_mode = if self.safe_mode == mode {
+                SafeMode::Off
+            } else {
+                mode
+            };
+            return true;
+        }
+        if prefix
             && key.modifiers.is_empty()
             && key.code
                 == KeyCode::Char(self.options.navigation.settings.shortcut)
@@ -1094,8 +1119,7 @@ impl App {
         if key.modifiers == KeyModifiers::CONTROL
             && key.code == KeyCode::Char(self.options.alternate_prefix)
         {
-            self.alternate_pending = (key.kind == KeyEventKind::Repeat
-                || !alternate)
+            self.prefix_pending = (key.kind == KeyEventKind::Repeat || !prefix)
                 && self.mode != Mode::Busy
                 && self.pending.confirmation.is_none()
                 && self.scan.is_none()
@@ -1119,11 +1143,11 @@ impl App {
         }
         // Typing ahead or cancelling should show the full prompt and status.
         self.busy_until = None;
-        let alternate = std::mem::take(&mut self.alternate_pending);
+        let prefix = std::mem::take(&mut self.prefix_pending);
         if self.history_search.is_some() {
             return self.search_key(key);
         }
-        if self.navigation_key(key, alternate) {
+        if self.prefix_key(key, prefix) {
             return false;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1176,8 +1200,7 @@ impl App {
         if self.confirm_key(key.code) || self.help_key(key.code) {
             return false;
         }
-        let alternate =
-            alternate || key.modifiers.contains(KeyModifiers::CONTROL);
+        let alternate = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.complete(key.code == KeyCode::BackTab);
@@ -1219,7 +1242,7 @@ impl App {
     }
 
     fn paste(&mut self, text: &str) {
-        self.alternate_pending = false;
+        self.prefix_pending = false;
         if self.mode == Mode::Streaming {
             return;
         }
@@ -1617,7 +1640,9 @@ impl App {
             self.local_help(&args);
             return false;
         }
-        if alternate && args[0].eq_ignore_ascii_case(b"KEYS") {
+        if (alternate || self.safe_mode != SafeMode::Off)
+            && args[0].eq_ignore_ascii_case(b"KEYS")
+        {
             self.scan_command(args);
             return false;
         }
@@ -1641,7 +1666,7 @@ impl App {
     fn scan_command(&mut self, mut args: Vec<Vec<u8>>) {
         if args.len() != 2 {
             self.status = format!(
-                "Usage: KEYS <pattern> (Ctrl+{}, Enter to scan)",
+                "Usage: KEYS <pattern> (Ctrl+{}, s, Enter to scan)",
                 self.options.alternate_prefix.to_ascii_uppercase()
             );
             return;
@@ -1711,6 +1736,11 @@ impl App {
     }
 
     fn start_execution(&mut self, request: Execution) {
+        if self.safe_mode == SafeMode::Once
+            && matches!(&request, Execution::Run(_) | Execution::Scan { .. })
+        {
+            self.safe_mode = SafeMode::Off;
+        }
         self.editor.remember();
         self.log([format!(
             "{}{}",
@@ -1784,7 +1814,9 @@ impl App {
                 self.catalog.commands.len(), self.config.info.redis_settings().db()),
             "HELP command: full command help; HELP @group: command list".into(),
             "Tab / Shift-Tab: cycle; Enter: accept candidate (press again to execute)".into(),
-            format!("Ctrl+{}, Enter (or Ctrl+Enter) on KEYS <pattern>: stream SCAN batches; Ctrl-C stops without disconnecting",
+            format!("Ctrl+{}, s / S: toggle safe mode for one command / until toggled off",
+                self.options.alternate_prefix.to_ascii_uppercase()),
+            format!("Ctrl+{}, s, Enter (or Ctrl+Enter) on KEYS <pattern>: stream SCAN batches; Ctrl-C stops without disconnecting",
                 self.options.alternate_prefix.to_ascii_uppercase()),
             format!("Ctrl+{}, {}: choose a server; Esc restores the draft", self.options.alternate_prefix.to_ascii_uppercase(), self.options.navigation.settings.shortcut),
             "\\connect (or \\c) [--all|--cluster] name|host:port|host port|-: switch server; - goes back".into(),
@@ -1816,8 +1848,12 @@ impl App {
     }
 
     fn input_prompt(&self) -> Rendered {
-        let indicator = if self.alternate_pending {
-            "[Alt]"
+        let indicator = if self.prefix_pending {
+            "[Prefix]"
+        } else if self.safe_mode == SafeMode::Once {
+            "[Safe]"
+        } else if self.safe_mode == SafeMode::Sticky {
+            "[Safe:sticky]"
         } else if self.control_keys.contains(&true) {
             "[Ctrl]"
         } else {
@@ -2456,7 +2492,8 @@ mod tests {
             scan: None,
             listing: None,
             control_keys: [false; 2],
-            alternate_pending: false,
+            prefix_pending: false,
+            safe_mode: SafeMode::Off,
             jump_draft: None,
             server_candidates: None,
             known_servers: Vec::new(),
@@ -2682,9 +2719,9 @@ mod tests {
             let prefix =
                 KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL);
             assert!(!app.on_key(prefix));
-            assert!(app.input_prompt().text.contains("[Alt]"));
+            assert!(app.input_prompt().text.contains("[Prefix]"));
             app.control_keys = [true, false];
-            assert!(app.input_prompt().text.contains("[Alt]"));
+            assert!(app.input_prompt().text.contains("[Prefix]"));
             assert!(!app.input_prompt().text.contains("[Ctrl]"));
             assert!(executed.try_recv().is_err());
             for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
@@ -2693,21 +2730,160 @@ mod tests {
                     prefix.modifiers,
                     kind,
                 ));
-                assert!(app.alternate_pending);
+                assert!(app.prefix_pending);
             }
+            app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+            assert!(app.input_prompt().text.contains("[Safe]"));
             app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             let Execution::Scan { pattern, .. } = executed.try_recv().unwrap()
             else {
                 panic!("expected alternate KEYS");
             };
             assert_eq!(pattern, b"a b\0\xff*");
-            assert!(!app.alternate_pending);
-            assert!(!app.input_prompt().text.contains("[Alt]"));
+            assert!(!app.prefix_pending);
+            assert!(!app.input_prompt().text.contains("[Prefix]"));
             assert!(!app.input_prompt().text.contains("[Ctrl]"));
             app.mode = Mode::Ready;
             app.editor.line = "KEYS *".into();
             app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             assert!(matches!(executed.try_recv(), Ok(Execution::Run(_))));
+        }
+    }
+
+    #[test]
+    fn prefix_enter_does_not_enable_safe_mode() {
+        let (mut app, mut executed) = test_app();
+        app.editor.line = "KEYS *".into();
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let Execution::Run(args) = executed.try_recv().unwrap() else {
+            panic!("expected ordinary KEYS");
+        };
+        assert_eq!(args, [b"KEYS".to_vec(), b"*".to_vec()]);
+        assert!(app.safe_mode == SafeMode::Off);
+    }
+
+    #[test]
+    fn safe_mode_survives_editing_completion_and_invalid_submissions() {
+        let (mut app, mut executed) = test_app();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        app.paste(" more");
+        assert_eq!(app.editor.line, "GET a! more");
+        app.popup = Some(Popup {
+            candidates: vec!["another".into()],
+            selected: 0,
+            span: 4..app.editor.line.len(),
+        });
+        app.on_key(enter);
+        assert_eq!(app.editor.line, "GET another");
+        assert!(app.safe_mode == SafeMode::Once);
+        assert!(executed.try_recv().is_err());
+        for line in ["", "KEYS \"unfinished", "KEYS", "KEYS a b", "CLEAR"] {
+            app.editor.line = line.into();
+            app.on_key(enter);
+            assert!(app.safe_mode == SafeMode::Once, "{line}");
+            assert!(executed.try_recv().is_err());
+        }
+        app.editor.line = "GET another".into();
+        app.on_key(enter);
+        assert!(matches!(executed.try_recv(), Ok(Execution::Run(_))));
+        assert!(app.safe_mode == SafeMode::Off);
+    }
+
+    #[test]
+    fn safe_mode_toggles_and_sticky_mode_survives_commands() {
+        let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let once = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            let (mut app, mut executed) = test_app();
+            let sticky = KeyEvent::new(KeyCode::Char('S'), modifiers);
+            for (key, expected) in [
+                (once, SafeMode::Once),
+                (once, SafeMode::Off),
+                (once, SafeMode::Once),
+                (sticky, SafeMode::Sticky),
+                (once, SafeMode::Once),
+                (sticky, SafeMode::Sticky),
+                (sticky, SafeMode::Off),
+                (sticky, SafeMode::Sticky),
+            ] {
+                app.on_key(prefix);
+                app.on_key(key);
+                assert!(app.safe_mode == expected);
+                assert_eq!(app.editor.line, "GET a");
+                assert!(executed.try_recv().is_err());
+            }
+            assert!(app.input_prompt().text.contains("[Safe:sticky]"));
+            for line in ["KEYS *", "GET a", "KEYS foo:*"] {
+                app.mode = Mode::Ready;
+                app.editor.line = line.into();
+                app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                let request = executed.try_recv().unwrap();
+                if line.starts_with("KEYS") {
+                    assert!(matches!(request, Execution::Scan { .. }));
+                } else {
+                    assert!(matches!(request, Execution::Run(_)));
+                }
+                assert!(app.safe_mode == SafeMode::Sticky);
+            }
+            app.mode = Mode::Ready;
+            app.on_key(prefix);
+            app.on_key(sticky);
+            app.editor.line = "KEYS *".into();
+            app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(executed.try_recv(), Ok(Execution::Run(_))));
+        }
+    }
+
+    #[test]
+    fn safe_mode_is_consumed_only_after_reply_confirmation() {
+        let (mut app, mut executed) = test_app();
+        app.safe_mode = SafeMode::Once;
+        for accept in [false, true] {
+            app.editor.line = "LRANGE list:a 0 -1".into();
+            app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(app.safe_mode == SafeMode::Once);
+            app.estimated(Some(1_000_000));
+            assert!(app.pending.confirmation.is_some());
+            assert!(executed.try_recv().is_err());
+            app.on_key(KeyEvent::new(
+                KeyCode::Char(if accept { 'y' } else { 'n' }),
+                KeyModifiers::NONE,
+            ));
+            if accept {
+                assert!(matches!(executed.try_recv(), Ok(Execution::Run(_))));
+                assert!(app.safe_mode == SafeMode::Off);
+            } else {
+                assert!(executed.try_recv().is_err());
+                assert!(app.safe_mode == SafeMode::Once);
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mode_survives_server_selection_and_rejected_scans() {
+        for safe_mode in [SafeMode::Once, SafeMode::Sticky] {
+            let (mut app, mut executed) = test_app();
+            app.safe_mode = safe_mode;
+            app.on_key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL,
+            ));
+            app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+            assert_eq!(app.editor.line, "\\connect ");
+            app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert_eq!(app.editor.line, "GET a");
+            assert!(app.safe_mode == safe_mode);
+            for mode in [Mode::Stateful, Mode::Subscribed, Mode::Disconnected] {
+                app.mode = mode;
+                app.editor.line = "KEYS *".into();
+                app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                assert!(executed.try_recv().is_err());
+                assert!(app.safe_mode == safe_mode);
+            }
         }
     }
 
@@ -2723,7 +2899,7 @@ mod tests {
             let (mut app, mut executed) = test_app();
             app.on_key(prefix);
             app.on_key(key);
-            assert!(!app.alternate_pending);
+            assert!(!app.prefix_pending);
             assert!(executed.try_recv().is_err());
             if key.code == KeyCode::Char('!') {
                 assert_eq!(app.editor.line, "GET a!");
@@ -2735,7 +2911,7 @@ mod tests {
         let (mut app, _) = test_app();
         app.on_key(prefix);
         app.paste("!");
-        assert!(!app.alternate_pending);
+        assert!(!app.prefix_pending);
         assert_eq!(app.editor.line, "GET a!");
     }
 
@@ -2752,13 +2928,13 @@ mod tests {
         app.on_key(prefix);
         app.on_key(enter);
         assert_eq!(app.editor.line, "GET another");
-        assert!(!app.alternate_pending);
+        assert!(!app.prefix_pending);
         assert!(executed.try_recv().is_err());
 
         app.pending.args = Some(vec![b"LRANGE".to_vec()]);
         app.pending.confirmation = Some(1000);
         app.on_key(prefix);
-        assert!(!app.alternate_pending);
+        assert!(!app.prefix_pending);
         assert_eq!(app.pending.confirmation, Some(1000));
         app.on_key(enter);
         assert!(executed.try_recv().is_err());
@@ -2773,14 +2949,15 @@ mod tests {
             app.mode = mode;
             app.editor.line = "KEYS *".into();
             app.on_key(prefix);
+            app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
             app.on_key(enter);
             assert!(executed.try_recv().is_err());
-            assert!(!app.alternate_pending);
+            assert!(!app.prefix_pending);
         }
         let (mut app, mut executed) = test_app();
         app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
         app.on_key(prefix);
-        assert!(!app.alternate_pending);
+        assert!(!app.prefix_pending);
         assert!(app.history_search.is_some());
         assert!(executed.try_recv().is_err());
     }

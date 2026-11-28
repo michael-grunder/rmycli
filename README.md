@@ -392,7 +392,7 @@ Restart an open shell to load changes. Named placeholders are case sensitive:
 | `{db}` | Current database number, including zero |
 | `{database}` | `[N]` for a nonzero database, otherwise empty |
 | `{transport}` | `redis`, `rediss`, or `unix` |
-| `{ctrl}` | `[Alt]` while the alternate prefix is pending; otherwise `[Ctrl]` while Ctrl is held with modifier-event support |
+| `{ctrl}` | `[Prefix]` while awaiting an action, `[Safe]` for one command, `[Safe:sticky]` for persistent safe mode; otherwise `[Ctrl]` while Ctrl is held with modifier-event support |
 | `{color:cyan}` | Set foreground color for following prompt text |
 | `{reset}` | Restore the terminal's default foreground color |
 
@@ -776,7 +776,8 @@ Command names are restricted to the live catalog when `COMMAND` succeeds.
 | Enter with popup open | Accept the candidate; does **not** execute |
 | Enter without popup | Submit the command |
 | Ctrl+X, then c | Choose a server; Esc restores the draft |
-| Ctrl+X, then Enter on `KEYS <pattern>` | Stream matching keys with `SCAN` (configurable prefix) |
+| Ctrl+X, then s | Toggle safe mode for the next Redis command (configurable prefix) |
+| Ctrl+X, then S | Toggle persistent safe mode until switched off |
 | Ctrl+Enter on `KEYS <pattern>` | Same alternate action on supporting terminals |
 | Hold Ctrl (with modifier-event support) | Show `[Ctrl]` in the prompt |
 | Escape | Close the popup or cancel discovery/confirmation |
@@ -849,8 +850,9 @@ it does not require extended keys or the Kitty keyboard protocol. No tmux
 configuration changes are needed with its default bindings. A custom tmux
 binding or terminal shortcut that intercepts Ctrl-R can still prevent delivery.
 
-Experiment with `KEYS *` or `KEYS foo:*` followed by **Ctrl+X, then Enter** to stream
-keys using `SCAN` until cursor zero. The pattern is passed through unchanged:
+Experiment with `KEYS *` or `KEYS foo:*` followed by **Ctrl+X, then s, then Enter**
+to stream keys using `SCAN` until cursor zero. The pattern passes through
+unchanged:
 `KEYS foo:*` uses `SCAN ... MATCH foo:* COUNT 128`. Empty batches do not stop
 iteration. Output is streamed with bounded buffering; duplicates are possible
 and the listing is not a snapshot. It covers the current database on the
@@ -859,19 +861,35 @@ connected node, without completion budgets or a unique-key-count claim.
 **Ctrl-C stops further iterations without exiting or disconnecting.** Any
 in-flight request finishes first; buffered keys are discarded, and the output
 is labeled partial. You can then run another command on the same connection.
-Alternate `KEYS` is unavailable during MULTI, WATCH, or streaming sessions.
-Normal Enter still sends `KEYS` directly; there is no default-remapping setting
-yet. With a completion popup open, either Enter only accepts the candidate
-and consumes the prefix; press the prefix again before Enter to scan.
+Safe-mode `KEYS` is unavailable during MULTI, WATCH, or streaming sessions.
+With safe mode off, normal Enter still sends `KEYS` directly. Safe mode currently
+only translates `KEYS`; other commands execute normally. Translations such as
+`SMEMBERS` to `SSCAN` are not implemented yet.
 
-Ctrl+X is a one-shot prefix: release it, then press Enter. The prompt's `{ctrl}`
-field shows `[Alt]` while waiting. The configured navigation key (`c` by
-default) opens server selection. Other keys cancel the prefix and retain
-its normal action; pressing Ctrl+X again, pasting, or changing focus also clears
-it. The prefix is inactive during history search, help, confirmations, and busy
-or streaming work. It uses ordinary control bytes and works through tmux with
-default bindings, without extended keyboard support. Ctrl+X avoids tmux's
-default Ctrl+B prefix. If your terminal or custom tmux bindings intercept it,
+Ctrl+X is an action prefix: release it, then press an action key. The prompt's
+`{ctrl}` field shows `[Prefix]` while waiting:
+
+- `s` toggles safe mode for the next Redis command, shown as `[Safe]`.
+- `S` toggles persistent safe mode, shown as `[Safe:sticky]`, until toggled off
+  or rmycli exits. This is session state, not a saved configuration setting.
+- The configured navigation key (`c` by default) opens server selection.
+
+Each safe-mode shortcut turns its own mode off if already selected; otherwise
+it selects that mode, replacing the other one. Safe mode survives editing,
+pasting, focus changes, history search, and server selection. Accepting a
+completion candidate does not consume one-command safe mode: press Enter
+again to execute. One-command mode clears when a Redis command is dispatched,
+even when that command has no translation. Empty input, parse errors, rejected
+scans, declined confirmations, and local commands leave it enabled.
+
+The prefix itself does not enable safe mode. Other keys cancel the pending
+prefix and retain their normal action, so Ctrl+X then Enter submits normally
+using the current safe-mode setting. Pressing Ctrl+X again, pasting, or changing
+focus also clears the pending prefix. The prefix is inactive during history
+search, help, confirmations, and busy or streaming work. It uses ordinary
+control bytes and works through tmux with default bindings, without extended
+keyboard support. Ctrl+X avoids tmux's default Ctrl+B prefix. If your terminal
+or custom tmux bindings intercept it,
 choose a different letter in `rmycli.toml`:
 
 ```toml
@@ -887,7 +905,7 @@ restores Ctrl+X. Restart rmycli after editing. Values are case-insensitive
 Ctrl+Enter remains available and requires a terminal that distinguishes it from
 Enter. The editor requests the Kitty keyboard protocol, including modifier
 presses and releases.
-On supporting terminals, holding either Ctrl key changes
+With safe mode off and no prefix pending, holding either Ctrl key changes
 `default@127.0.0.1:6379 ❯` to `default@127.0.0.1:6379 [Ctrl]❯`; releasing it restores
 the prompt. Modifier events leave the input, completion popup, and confirmation
 unchanged. Shift remains available
@@ -895,7 +913,7 @@ for typing case-sensitive keys. Ctrl+Enter with a popup open only accepts the
 candidate; release events never submit commands.
 
 Terminals or multiplexers without this support may send plain Enter for both,
-which executes ordinary `KEYS`. They may also omit standalone Ctrl presses and
+which executes ordinary `KEYS` when safe mode is off. They may also omit Ctrl presses and
 releases, so the held-key indicator cannot work there. Ctrl chords other than
 the configured prefix do not turn on the indicator, since their releases may
 never be reported.
@@ -1004,7 +1022,7 @@ and `unset` (restart an open shell to load changes):
 
 ```toml
 [navigation]
-shortcut = "c"                # Lowercase letter after the alternate prefix
+shortcut = "c"                # Lowercase letter after the prefix; s is reserved
 prefer-cluster = true         # false sorts all candidates alphabetically
 discover-cluster = true       # false disables CLUSTER NODES lookups
 reuse-cluster-auth = true     # Only verified peers inherit source credentials
@@ -1269,8 +1287,8 @@ cargo build --locked
 python3 tests/terminal_smoke.py
 ```
 
-When `tmux` is installed, the smoke suite also checks Ctrl-R search and Ctrl+X
-followed by Enter for alternate `KEYS` in a
+When `tmux` is installed, the smoke suite also checks Ctrl-R search and the
+Ctrl+X, s / S safe-mode actions, including streaming `KEYS`, in a
 private tmux server with no user configuration. Linux CI installs tmux for this
 check. The test does not connect to or modify existing tmux sessions.
 

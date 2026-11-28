@@ -588,6 +588,7 @@ mod tests {
         for source in [
             "[navigation]\nshortcut = 'cc'",
             "[navigation]\nshortcut = 'C'",
+            "[navigation]\nshortcut = 's'",
             "[navigation]\nshortcut = '1'",
             "[navigation]\nmigrate-timeout-ms = 0",
             "[navigation]\nmigrate-timeout-ms = -1",

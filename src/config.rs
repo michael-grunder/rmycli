@@ -134,6 +134,11 @@ impl Settings {
                 "navigation.shortcut must be a lowercase letter (a-z)".into()
             );
         }
+        if settings.navigation.shortcut == 's' {
+            return Err(
+                "navigation.shortcut 's' is reserved for safe mode".into()
+            );
+        }
         if settings.navigation.migrate_timeout_ms == 0 {
             return Err("navigation.migrate-timeout-ms must be positive".into());
         }

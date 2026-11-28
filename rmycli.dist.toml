@@ -43,9 +43,12 @@ auto-cluster = true
 #   rmycli config set history-per-server false
 history-per-server = true
 
-# One-shot alternate execution: type KEYS <pattern>, then Ctrl+X, then Enter
-# to stream SCAN batches. Ctrl+X, c opens server navigation. Other keys or
-# paste cancel the prefix; keys keep their normal behavior. The prefix also lights the prompt's {ctrl} indicator.
+# Action prefix: Ctrl+X, s toggles safe mode for one Redis command; Ctrl+X, S
+# toggles persistent safe mode. Safe mode currently only translates KEYS to
+# streaming SCAN. Type KEYS <pattern>, then Ctrl+X, s, Enter to use it once.
+# Ctrl+X, c opens server navigation. Other keys or paste cancel the pending
+# prefix; keys keep their normal behavior. Safe mode survives editing and
+# completion. The prompt's {ctrl} indicator shows the prefix or safe-mode state.
 # Uses ordinary control bytes, including through tmux with default bindings.
 # Case-insensitive Ctrl+<letter>; editor shortcuts and terminal aliases
 # (A, C, D, E, H, I, J, K, L, M, R, U) are reserved. Avoid your tmux prefix.
@@ -126,7 +129,8 @@ prompt = "{color:cyan}{user}@{address}{database}{reset} {color:green}{ctrl}❯{r
 #   {db}         Current database number, INCLUDING zero: 0, 1, 2, ...
 #   {database}   Optional bracketed suffix: empty for db 0, otherwise [1], [2]...
 #   {transport}  "redis" for TCP, "rediss" for TLS, or "unix" for sockets.
-#   {ctrl}       "[Alt]" while the alternate prefix is pending; otherwise "[Ctrl]"
+#   {ctrl}       "[Prefix]" while waiting for an action, "[Safe]" for one command,
+#                "[Safe:sticky]" for persistent safe mode; otherwise "[Ctrl]"
 #                while Ctrl is held (requires modifier events). Omit to hide it;
 #                shortcuts still work. Command echoes omit the indicator.
 #
@@ -288,6 +292,7 @@ tls = false        # true enables TLS with certificate verification.
 #   rmycli config set navigation.shortcut j
 #   rmycli config set navigation.reuse-cluster-auth false
 [navigation]
+# Lowercase letter after the prefix; s is reserved for safe mode.
 shortcut = "c"
 prefer-cluster = true
 discover-cluster = true
