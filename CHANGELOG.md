@@ -49,6 +49,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Start the isolated cluster navigation fixture on Redis 8.12, which protects
+  non-TLS cluster buses by default. Detect the setting for compatibility with
+  older Redis, bind the test nodes to loopback, and report Redis startup logs
+  when an integration fixture fails.
+
 - Make terminal fixtures portable to macOS: drain PTY output before closing
   the slave, handle EOF, and keep temporary socket paths short. Update the
   auth fixture for the existing plaintext-deletion confirmation.

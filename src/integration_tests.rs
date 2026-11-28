@@ -34,6 +34,8 @@ impl RedisFixture {
         ));
         std::fs::create_dir_all(&path).unwrap();
         let socket = path.join("redis.sock");
+        let log_path = path.join("redis.log");
+        let log = std::fs::File::create(&log_path).unwrap();
         let child = Command::new("redis-server")
             .args([
                 "--port",
@@ -48,13 +50,13 @@ impl RedisFixture {
             .args(["--unixsocketperm", "700", "--dir"])
             .arg(&path)
             .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
             .spawn()
             .expect("install redis-server to run isolated integration tests");
         let mut info = ("127.0.0.1", 6379).into_connection_info().unwrap();
         info = info.set_addr(ConnectionAddr::Unix(socket));
-        let fixture = Self {
+        let mut fixture = Self {
             child,
             path,
             config: Config {
@@ -71,10 +73,12 @@ impl RedisFixture {
             },
         };
         let start = Instant::now();
-        while fixture.config.connect_auxiliary().is_err() {
+        while let Err(error) = fixture.config.connect_auxiliary() {
+            let status = fixture.child.try_wait().unwrap();
             assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "isolated Redis failed to start"
+                status.is_none() && start.elapsed() < Duration::from_secs(5),
+                "isolated Redis failed to start (exit: {status:?}): {error}\n{}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1633,29 +1637,41 @@ async fn worker_switches_named_instances_and_back_with_metadata_and_database() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn cluster_navigation_discovers_peers_and_switches_for_administration() {
+    // Newer Redis requires an explicit opt-out for a non-TLS cluster bus.
+    // Probe the setting so older Redis versions never see an unknown option.
+    let probe = RedisFixture::new();
+    let bus_protection_supported = !redis::cmd("CONFIG")
+        .arg("GET")
+        .arg("cluster-bus-port-protected-mode")
+        .query::<Vec<String>>(&mut probe.connection())
+        .unwrap()
+        .is_empty();
+    drop(probe);
+    let cluster_node = |port: u16, bus: u16| {
+        let port = port.to_string();
+        let bus = bus.to_string();
+        let mut args = vec![
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--cluster-enabled",
+            "yes",
+            "--cluster-config-file",
+            "nodes.conf",
+            "--cluster-port",
+            &bus,
+        ];
+        if bus_protection_supported {
+            args.extend(["--cluster-bus-port-protected-mode", "no"]);
+        }
+        RedisFixture::with_args(&args)
+    };
     let first_port = unused_tcp_port();
-    let first = RedisFixture::with_args(&[
-        "--port",
-        &first_port.to_string(),
-        "--cluster-enabled",
-        "yes",
-        "--cluster-config-file",
-        "nodes.conf",
-        "--cluster-port",
-        &unused_tcp_port().to_string(),
-    ]);
+    let first = cluster_node(first_port, unused_tcp_port());
     let second_port = unused_tcp_port();
     let second_bus = unused_tcp_port();
-    let second = RedisFixture::with_args(&[
-        "--port",
-        &second_port.to_string(),
-        "--cluster-enabled",
-        "yes",
-        "--cluster-config-file",
-        "nodes.conf",
-        "--cluster-port",
-        &second_bus.to_string(),
-    ]);
+    let second = cluster_node(second_port, second_bus);
     redis::cmd("CLUSTER")
         .arg("MEET")
         .arg("127.0.0.1")

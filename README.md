@@ -1249,7 +1249,10 @@ provides temporary files for atomic replacement.
 
 Install `redis-server` for the isolated integration fixtures, which start their
 own Unix-socket servers with persistence disabled. Tests never use an existing
-Redis database. Before every commit, including documentation-only commits:
+Redis database. The cluster navigation fixture also opens loopback-only TCP
+ports and disables cluster-bus protection when the installed Redis exposes that
+setting, so its disposable nodes can communicate without TLS. Startup failures
+include the Redis log. Before every commit, including documentation-only commits:
 
 ```sh
 cargo fmt --all -- --check
