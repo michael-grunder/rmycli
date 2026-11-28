@@ -26,6 +26,7 @@ pub struct Settings {
     pub save_auth: crate::auth::SaveAuth,
     pub theme: Theme,
     pub instances: BTreeMap<String, Instance>,
+    pub navigation: crate::navigation::Settings,
 }
 
 impl Default for Settings {
@@ -46,6 +47,7 @@ impl Default for Settings {
             save_auth: crate::auth::SaveAuth::default(),
             theme: Theme::default(),
             instances: BTreeMap::new(),
+            navigation: crate::navigation::Settings::default(),
         }
     }
 }
@@ -127,6 +129,14 @@ impl Settings {
         let settings: Self = toml::from_str(source)
             .map_err(|error: toml::de::Error| error.message().to_owned())?;
         validate_resp(settings.resp)?;
+        if !settings.navigation.shortcut.is_ascii_lowercase() {
+            return Err(
+                "navigation.shortcut must be a lowercase letter (a-z)".into()
+            );
+        }
+        if settings.navigation.migrate_timeout_ms == 0 {
+            return Err("navigation.migrate-timeout-ms must be positive".into());
+        }
         if settings.tick_ms == 0 || settings.keys_hints.tick_ms == Some(0) {
             return Err("tick-ms must be a positive integer".into());
         }

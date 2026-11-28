@@ -17,11 +17,20 @@ pub enum Execution {
         pattern: Vec<u8>,
         cancelled: Arc<AtomicBool>,
     },
+    Connect {
+        args: Vec<String>,
+        navigation: Arc<crate::navigation::Navigation>,
+    },
     Reconnect,
     Auth(crate::auth::Action),
 }
 
 pub enum Assistance {
+    Servers {
+        generation: u64,
+        config: Config,
+        discover_cluster: bool,
+    },
     ConfigNames {
         generation: u64,
         config: Config,
@@ -62,6 +71,11 @@ pub enum Assistance {
 }
 
 pub enum Event {
+    Servers {
+        generation: u64,
+        peers: Vec<crate::navigation::Endpoint>,
+        known: Vec<crate::navigation::Endpoint>,
+    },
     Executed {
         lines: Vec<String>,
         config: Config,
@@ -209,26 +223,75 @@ fn discover_config(
     })
 }
 
+fn assist_servers(
+    expected: u64,
+    config: &Config,
+    discover_cluster: bool,
+    generation: &AtomicU64,
+    events: &SyncSender<Event>,
+) {
+    if generation.load(Ordering::Relaxed) != expected {
+        return;
+    }
+    let peers = if discover_cluster {
+        crate::navigation::discover(config)
+    } else {
+        Vec::new()
+    };
+    let known = config
+        .auth_store
+        .as_ref()
+        .and_then(|store| store.endpoints().ok())
+        .unwrap_or_default();
+    let _ = events.send(Event::Servers {
+        generation: expected,
+        peers,
+        known,
+    });
+}
+
+fn next_assistance(
+    receiver: &Receiver<Assistance>,
+    cached: &mut HintConnection,
+    generation: &AtomicU64,
+) -> Option<Assistance> {
+    loop {
+        match receiver.recv_timeout(IDLE_CHECK) {
+            Ok(request) => return Some(request),
+            Err(RecvTimeoutError::Timeout) => {
+                if cached.as_ref().is_some_and(|(owner, _)| {
+                    *owner != generation.load(Ordering::Relaxed)
+                }) {
+                    *cached = None;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 fn assist_loop(
     receiver: &Receiver<Assistance>,
     events: &SyncSender<Event>,
     generation: &AtomicU64,
 ) {
     let mut cached: HintConnection = None;
-    loop {
-        let request = match receiver.recv_timeout(IDLE_CHECK) {
-            Ok(request) => request,
-            Err(RecvTimeoutError::Timeout) => {
-                if cached.as_ref().is_some_and(|(owner, _)| {
-                    *owner != generation.load(Ordering::Relaxed)
-                }) {
-                    cached = None;
-                }
-                continue;
-            }
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
+    while let Some(request) = next_assistance(receiver, &mut cached, generation)
+    {
         match request {
+            Assistance::Servers {
+                generation: expected,
+                config,
+                discover_cluster,
+            } => {
+                assist_servers(
+                    expected,
+                    &config,
+                    discover_cluster,
+                    generation,
+                    events,
+                );
+            }
             Assistance::ConfigNames {
                 generation: expected,
                 config,
@@ -467,6 +530,48 @@ async fn reconnect(
     }
 }
 
+fn publish_result(
+    session: &mut Session,
+    result: redis::RedisResult<Vec<String>>,
+    id: Option<i64>,
+    events: &SyncSender<Event>,
+) -> Option<bool> {
+    let connected = result
+        .as_ref()
+        .err()
+        .is_none_or(|error| !error.is_io_error());
+    let mut lines = result.unwrap_or_else(|error| {
+        vec![format!("(error) {}", crate::output::error_message(&error))]
+    });
+    lines.append(&mut session.notices);
+    events.send(executed(session, lines, id, connected)).ok()?;
+    Some(connected)
+}
+
+async fn next_execution(
+    session: &mut Session,
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<Execution>,
+    events: &SyncSender<Event>,
+    cancel: &tokio::sync::Notify,
+    listening: bool,
+) -> Option<Execution> {
+    loop {
+        tokio::select! {
+            biased;
+            request = requests.recv() => return request,
+            () = cancel.notified() => return Some(Execution::Reconnect),
+            reply = session.connection.recv_response(), if listening => {
+                match reply {
+                    Ok(reply) => {
+                        if !received_message(session, events, &reply) { return None; }
+                    }
+                    Err(_) => return Some(Execution::Reconnect),
+                }
+            }
+        }
+    }
+}
+
 async fn execution_loop(
     mut session: Session,
     mut requests: tokio::sync::mpsc::UnboundedReceiver<Execution>,
@@ -475,6 +580,7 @@ async fn execution_loop(
 ) {
     let mut id = announce(&mut session, events).await;
     let mut auth_revision = session.auth_revision;
+    let mut previous = None;
     let mut listening = true;
     let mut needs_reconnect = false;
     loop {
@@ -483,24 +589,16 @@ async fn execution_loop(
             auth_revision = session.auth_revision;
             needs_reconnect = false;
         }
-        let request = tokio::select! {
-            biased;
-            request = requests.recv() => match request {
-                Some(request) => request,
-                None => return,
-            },
-            () = cancel.notified() => Execution::Reconnect,
-            reply = session.connection.recv_response(), if listening => {
-                match reply {
-                    Ok(reply) => {
-                        if !received_message(&session, events, &reply) {
-                            return;
-                        }
-                    }
-                    Err(_) => needs_reconnect = true,
-                }
-                continue;
-            }
+        let Some(request) = next_execution(
+            &mut session,
+            &mut requests,
+            events,
+            cancel,
+            listening,
+        )
+        .await
+        else {
+            return;
         };
         match request {
             request @ (Execution::Run(_) | Execution::Scan { .. }) => {
@@ -523,25 +621,13 @@ async fn execution_loop(
                 if previous_addr != *session.config.info.addr() {
                     id = client_id(&mut session).await;
                 }
-                let connected = result
-                    .as_ref()
-                    .err()
-                    .is_none_or(|error| !error.is_io_error());
+                let Some(connected) =
+                    publish_result(&mut session, result, id, events)
+                else {
+                    return;
+                };
                 listening = connected;
                 needs_reconnect = !connected;
-                let mut lines = result.unwrap_or_else(|error| {
-                    vec![format!(
-                        "(error) {}",
-                        crate::output::error_message(&error)
-                    )]
-                });
-                lines.append(&mut session.notices);
-                if events
-                    .send(executed(&session, lines, id, connected))
-                    .is_err()
-                {
-                    return;
-                }
                 if connected
                     && session.assistance_allowed()
                     && auth_revision != session.auth_revision
@@ -550,11 +636,78 @@ async fn execution_loop(
                     auth_revision = session.auth_revision;
                 }
             }
+            Execution::Connect { args, navigation } => {
+                let result = switch_connection(
+                    &mut session,
+                    &mut previous,
+                    &args,
+                    &navigation,
+                    cancel,
+                )
+                .await;
+                match result {
+                    Ok(()) => {
+                        id = announce(&mut session, events).await;
+                        auth_revision = session.auth_revision;
+                        listening = true;
+                    }
+                    Err(error) => {
+                        let _ = events.send(executed(
+                            &session,
+                            vec![format!(
+                                "(error) {error}; connection unchanged"
+                            )],
+                            id,
+                            listening,
+                        ));
+                    }
+                }
+            }
             Execution::Auth(action) => {
                 credential_action(&session, action, events, id, listening);
             }
             Execution::Reconnect => needs_reconnect = true,
         }
+    }
+}
+
+async fn switch_connection(
+    session: &mut Session,
+    previous: &mut Option<Config>,
+    args: &[String],
+    navigation: &crate::navigation::Navigation,
+    cancel: &tokio::sync::Notify,
+) -> Result<(), String> {
+    if session.assistance_allowed() {
+        let peers = if navigation.needs_peers(args) {
+            crate::navigation::discover(&session.config)
+        } else {
+            Vec::new()
+        };
+        let config = if args == ["-"] || args == ["--all", "-"] {
+            previous
+                .clone()
+                .ok_or_else(|| "No previous connection".to_owned())
+        } else {
+            navigation.resolve(args, &session.config, &peers)
+        };
+        match config {
+            Ok(config) => {
+                let old = session.config.clone();
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.notified() => Err("Connection switch cancelled".to_owned()),
+                    result = session.switch(config) => result.map_err(|e| crate::output::error_message(&e)),
+                };
+                if result.is_ok() {
+                    *previous = Some(old);
+                }
+                result
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        Err("Connection switching is unavailable during MULTI, WATCH, subscriptions, or streaming".into())
     }
 }
 
@@ -580,7 +733,9 @@ async fn execute_request(
                 .await
                 .map(|()| Vec::new())
         }
-        Execution::Reconnect | Execution::Auth(_) => unreachable!(),
+        Execution::Reconnect
+        | Execution::Auth(_)
+        | Execution::Connect { .. } => unreachable!(),
     }
 }
 

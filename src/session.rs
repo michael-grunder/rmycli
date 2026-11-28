@@ -153,6 +153,21 @@ impl Session {
         Ok(session)
     }
 
+    /// Retain the current socket and session if connecting or authenticating
+    /// fails (or this future is cancelled).
+    pub async fn switch(&mut self, config: Config) -> RedisResult<()> {
+        if !self.assistance_allowed() {
+            return Err((
+                redis::ErrorKind::Client,
+                "Cannot switch a stateful session",
+            )
+                .into());
+        }
+        let fresh = Self::open(config).await?;
+        *self = fresh;
+        Ok(())
+    }
+
     pub fn subscribed(&self) -> bool {
         self.subscriptions
             .iter()

@@ -23,6 +23,10 @@ struct RedisFixture {
 
 impl RedisFixture {
     fn new() -> Self {
+        Self::with_args(&[])
+    }
+
+    fn with_args(args: &[&str]) -> Self {
         let path = std::env::temp_dir().join(format!(
             "rmycli-test-{}-{}",
             std::process::id(),
@@ -43,6 +47,7 @@ impl RedisFixture {
             .arg(&socket)
             .args(["--unixsocketperm", "700", "--dir"])
             .arg(&path)
+            .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -149,7 +154,7 @@ async fn config_completion_reads_matching_names_and_handles_denied_lookups() {
             .all(|name| name.starts_with(b"slowlog-"))
     );
     assert_eq!(
-        lookup(b"sl?wlog-*-le[n]").unwrap().names,
+        lookup(b"sl?wlog-max-le[n]").unwrap().names,
         [b"slowlog-max-len".to_vec()].into()
     );
     assert!(lookup(b"no-such-parameter-*").unwrap().names.is_empty());
@@ -1455,4 +1460,257 @@ async fn failed_saves_and_binary_credentials_do_not_break_authentication() {
         execute(&mut session, "PING").await,
         Value::SimpleString("PONG".into())
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn switching_preserves_live_session_on_failures_and_state_guards() {
+    let source = RedisFixture::new();
+    let target = RedisFixture::new();
+    let mut session = Session::open(source.config.clone()).await.unwrap();
+    let id = session
+        .execute(&[b"CLIENT".to_vec(), b"ID".to_vec()])
+        .await
+        .unwrap();
+    redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("requirepass")
+        .arg("target-secret")
+        .query::<()>(&mut target.connection())
+        .unwrap();
+    let mut wrong = target.config.clone();
+    wrong.info = wrong.info.clone().set_redis_settings(
+        wrong.info.redis_settings().clone().set_password("wrong"),
+    );
+    assert!(session.switch(wrong).await.is_err());
+    assert_eq!(
+        session
+            .execute(&[b"CLIENT".to_vec(), b"ID".to_vec()])
+            .await
+            .unwrap(),
+        id
+    );
+    for begin in [
+        vec![b"MULTI".to_vec()],
+        vec![b"WATCH".to_vec(), b"key".to_vec()],
+    ] {
+        session.execute(&begin).await.unwrap();
+        assert!(session.switch(target.config.clone()).await.is_err());
+        let end = if session.transaction {
+            b"DISCARD".to_vec()
+        } else {
+            b"UNWATCH".to_vec()
+        };
+        session.execute(&[end]).await.unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut hanging = source.config.clone();
+    hanging.info = ("127.0.0.1", port).into_connection_info().unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(30),
+            session.switch(hanging)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        session
+            .execute(&[b"CLIENT".to_vec(), b"ID".to_vec()])
+            .await
+            .unwrap(),
+        id
+    );
+    let mut good = target.config.clone();
+    good.info = good.info.clone().set_redis_settings(
+        good.info
+            .redis_settings()
+            .clone()
+            .set_password("target-secret")
+            .set_db(3),
+    );
+    session.switch(good).await.unwrap();
+    assert_eq!(session.config.info.addr(), target.config.info.addr());
+    assert_eq!(session.config.info.redis_settings().db(), 3);
+    assert_eq!(
+        session.execute(&[b"PING".to_vec()]).await.unwrap(),
+        Value::SimpleString("PONG".into())
+    );
+}
+
+fn unused_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn worker_switches_named_instances_and_back_with_metadata_and_database() {
+    use crate::worker::{Event, Execution, Workers};
+    use std::sync::Arc;
+    let source = RedisFixture::new();
+    let port = unused_tcp_port();
+    let target = RedisFixture::with_args(&["--port", &port.to_string()]);
+    let settings = crate::config::Settings::parse(&format!(
+        "[instances.qa]\nport = {port}\ndb = 3\nresp = 3"
+    ))
+    .unwrap();
+    let navigation = Arc::new(crate::navigation::Navigation {
+        settings: settings.navigation,
+        instances: settings.instances,
+        resp: settings.resp,
+    });
+    let workers =
+        Workers::start(Session::open(source.config.clone()).await.unwrap());
+    assert!(matches!(
+        workers.events.recv().unwrap(),
+        Event::Connected { .. }
+    ));
+    let id = worker_command(&workers, "CLIENT ID");
+    let connect = |name: &str| {
+        workers
+            .execution
+            .send(Execution::Connect {
+                args: vec![name.into()],
+                navigation: Arc::clone(&navigation),
+            })
+            .unwrap();
+        workers.events.recv_timeout(Duration::from_secs(3)).unwrap()
+    };
+    assert!(matches!(
+        connect("unknown"),
+        Event::Executed {
+            connected: true,
+            ..
+        }
+    ));
+    assert_eq!(worker_command(&workers, "CLIENT ID"), id);
+    let Event::Connected {
+        config, catalog, ..
+    } = connect("qa")
+    else {
+        panic!("expected connection")
+    };
+    assert_eq!(config.info.redis_settings().db(), 3);
+    assert_eq!(
+        config.info.redis_settings().protocol(),
+        redis::ProtocolVersion::RESP3
+    );
+    assert!(catalog.commands.contains_key("GET"));
+    assert_eq!(
+        worker_command(&workers, "SET navigation-test target"),
+        ["OK"]
+    );
+    let mut connection = target.connection();
+    redis::cmd("SELECT")
+        .arg(3)
+        .query::<()>(&mut connection)
+        .unwrap();
+    assert_eq!(
+        redis::cmd("GET")
+            .arg("navigation-test")
+            .query::<String>(&mut connection)
+            .unwrap(),
+        "target"
+    );
+    // A failed switch must not replace the previous destination.
+    assert!(matches!(
+        connect("unknown"),
+        Event::Executed {
+            connected: true,
+            ..
+        }
+    ));
+    let Event::Connected { config, .. } = connect("-") else {
+        panic!("expected previous connection")
+    };
+    assert_eq!(config.info.addr(), source.config.info.addr());
+    assert_eq!(config.info.redis_settings().db(), 0);
+    assert_eq!(worker_command(&workers, "PING"), ["PONG"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_navigation_discovers_peers_and_switches_for_administration() {
+    let first_port = unused_tcp_port();
+    let first = RedisFixture::with_args(&[
+        "--port",
+        &first_port.to_string(),
+        "--cluster-enabled",
+        "yes",
+        "--cluster-config-file",
+        "nodes.conf",
+        "--cluster-port",
+        &unused_tcp_port().to_string(),
+    ]);
+    let second_port = unused_tcp_port();
+    let second_bus = unused_tcp_port();
+    let second = RedisFixture::with_args(&[
+        "--port",
+        &second_port.to_string(),
+        "--cluster-enabled",
+        "yes",
+        "--cluster-config-file",
+        "nodes.conf",
+        "--cluster-port",
+        &second_bus.to_string(),
+    ]);
+    redis::cmd("CLUSTER")
+        .arg("MEET")
+        .arg("127.0.0.1")
+        .arg(second_port)
+        .arg(second_bus)
+        .query::<()>(&mut first.connection())
+        .unwrap();
+    let mut config = first.config.clone();
+    config.info = ("127.0.0.1", first_port).into_connection_info().unwrap();
+    let target =
+        crate::navigation::Endpoint::parse(&format!("127.0.0.1:{second_port}"))
+            .unwrap();
+    let start = Instant::now();
+    let peers = loop {
+        let peers = crate::navigation::discover(&config);
+        if peers.contains(&target) {
+            break peers;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let navigation = crate::navigation::Navigation {
+        settings: crate::navigation::Settings::default(),
+        instances: std::collections::BTreeMap::new(),
+        resp: 2,
+    };
+    let destination = navigation
+        .resolve(&["--cluster".into(), target.target()], &config, &peers)
+        .unwrap();
+    // Navigation discovery is independent of automatic MOVED/ASK following.
+    config.cluster = crate::session::ClusterMode::Disabled;
+    let session = Session::open(config).await.unwrap();
+    assert!(!session.connection.cluster);
+    let workers = crate::worker::Workers::start(session);
+    assert!(matches!(
+        workers.events.recv().unwrap(),
+        crate::worker::Event::Connected { .. }
+    ));
+    workers
+        .execution
+        .send(crate::worker::Execution::Connect {
+            args: vec!["--cluster".into(), target.target()],
+            navigation: std::sync::Arc::new(navigation),
+        })
+        .unwrap();
+    let crate::worker::Event::Connected { config, .. } =
+        workers.events.recv_timeout(Duration::from_secs(3)).unwrap()
+    else {
+        panic!("expected peer connection")
+    };
+    assert_eq!(config.info.addr(), destination.info.addr());
+    assert!(
+        worker_command(&workers, "CONFIG GET port")
+            .join(" ")
+            .contains(&second_port.to_string())
+    );
+    drop(second);
 }

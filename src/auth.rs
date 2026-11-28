@@ -468,6 +468,28 @@ impl Store {
         Ok((file, document))
     }
 
+    /// Endpoint suggestions never unlock a vault or expose credentials.
+    pub fn endpoints(&self) -> io::Result<Vec<crate::navigation::Endpoint>> {
+        let file = if let Some(vault) = &self.vault {
+            let vault = vault.lock().map_err(|_| {
+                io::Error::other("credential store unavailable")
+            })?;
+            let Ok(file) = vault.file() else {
+                return Ok(Vec::new());
+            };
+            let file = file.clone();
+            drop(vault);
+            file
+        } else {
+            self.read_file()?.0
+        };
+        Ok(file
+            .servers
+            .keys()
+            .filter_map(|key| crate::navigation::Endpoint::parse(key).ok())
+            .collect())
+    }
+
     pub fn usernames(&self, addr: &ConnectionAddr) -> io::Result<Vec<String>> {
         // Shell completion must never unlock the vault or prompt for secrets.
         if self.vault.is_some() {
@@ -927,6 +949,8 @@ mod tests {
             .unwrap();
         store.migrate(&source).unwrap();
         assert_eq!(std::fs::read_to_string(&source.path).unwrap(), text);
+        assert_eq!(source.endpoints().unwrap(), store.endpoints().unwrap());
+        assert_eq!(store.endpoints().unwrap()[0].target(), "localhost:7000");
         store
             .save(&info("localhost", Some("default-secret")))
             .unwrap();
@@ -948,6 +972,27 @@ mod tests {
         assert_eq!(before, std::fs::read(&store.path).unwrap());
         store.clone().lock().unwrap();
         assert!(!store.vault.as_ref().unwrap().lock().unwrap().is_unlocked());
+        assert_eq!(
+            store.endpoints().unwrap(),
+            Vec::<crate::navigation::Endpoint>::new()
+        );
+    }
+
+    #[test]
+    fn endpoint_suggestions_preserve_tls_ipv6_and_skip_unix_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::plaintext(dir.path().join("auth.toml"), SaveAuth::Never);
+        std::fs::write(&store.path, "[servers.'rediss://[::1]:6380']\npassword = 'secret'\n[servers.'redis://host:6379']\npassword = 'other'\n[servers.'unix:/tmp/test.sock']\npassword = 'local'\n").unwrap();
+        assert_eq!(
+            store
+                .endpoints()
+                .unwrap()
+                .iter()
+                .map(crate::navigation::Endpoint::target)
+                .collect::<Vec<_>>(),
+            ["host:6379", "rediss://[::1]:6380"]
+        );
     }
 
     #[test]

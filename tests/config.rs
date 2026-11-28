@@ -118,6 +118,9 @@ fn boolean_settings_can_be_read_disabled_and_reset() {
     let fixture = Fixture::new();
     for (key, default) in [
         ("auto-cluster", "true\n"),
+        ("navigation.discover-cluster", "true\n"),
+        ("navigation.prefer-cluster", "true\n"),
+        ("navigation.reuse-cluster-auth", "true\n"),
         ("history-per-server", "true\n"),
         ("encrypt-auth", "false\n"),
     ] {
@@ -767,4 +770,33 @@ fn encrypted_file_detection_never_falls_back_to_plaintext() {
     assert!(message.contains("cannot load auth file"));
     assert!(message.contains("auth.enc"));
     assert!(source.exists());
+}
+
+#[test]
+fn navigation_shortcut_and_timeout_can_be_overridden_and_reset() {
+    let fixture = Fixture::new();
+    for (key, default, value, invalid) in [
+        ("navigation.shortcut", "c", "j", "ctrl+j"),
+        ("navigation.migrate-timeout-ms", "5000", "2000", "0"),
+    ] {
+        assert_eq!(
+            success(&mut fixture.config(&["get", key])),
+            format!("{default}\n")
+        );
+        success(&mut fixture.config(&["set", key, value]));
+        assert_eq!(
+            success(&mut fixture.config(&["get", key])),
+            format!("{value}\n")
+        );
+        error(&mut fixture.config(&["set", key, invalid]));
+        assert_eq!(
+            success(&mut fixture.config(&["get", key])),
+            format!("{value}\n")
+        );
+        success(&mut fixture.config(&["unset", key]));
+        assert_eq!(
+            success(&mut fixture.config(&["get", key])),
+            format!("{default}\n")
+        );
+    }
 }

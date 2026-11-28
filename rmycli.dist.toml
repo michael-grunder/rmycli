@@ -37,15 +37,15 @@ resp = 2
 #   rmycli config set auto-cluster false
 auto-cluster = true
 
-# Recall only the initial connection endpoint's history (default: true).
+# Recall only the current connection endpoint's history (default: true).
 # false shows all servers' entries in Up/Down and Ctrl-R, in saved order.
 # Entries still retain their server tags in the shared rmycli_history file.
 #   rmycli config set history-per-server false
 history-per-server = true
 
 # One-shot alternate execution: type KEYS <pattern>, then Ctrl+X, then Enter
-# to stream SCAN batches. Any other key or paste cancels the prefix; keys keep
-# their normal behavior. The prefix also lights the prompt's {ctrl} indicator.
+# to stream SCAN batches. Ctrl+X, c opens server navigation. Other keys or
+# paste cancel the prefix; keys keep their normal behavior. The prefix also lights the prompt's {ctrl} indicator.
 # Uses ordinary control bytes, including through tmux with default bindings.
 # Case-insensitive Ctrl+<letter>; editor shortcuts and terminal aliases
 # (A, C, D, E, H, I, J, K, L, M, R, U) are reserved. Avoid your tmux prefix.
@@ -281,3 +281,16 @@ tls = false        # true enables TLS with certificate verification.
 #
 # Quote instance names containing dots: [instances."qa.eu"]
 # CLI equivalent: rmycli config set 'instances."qa.eu".host' qa.example.com
+
+# Interactive \connect and Ctrl+X, c navigation. Local commands do not go to Redis.
+# Named instances, saved auth endpoints, and recently visited servers are offered.
+# Cluster peers are discovered on Tab; failed lookups retain local suggestions.
+#   rmycli config set navigation.shortcut j
+#   rmycli config set navigation.reuse-cluster-auth false
+[navigation]
+shortcut = "c"
+prefer-cluster = true
+discover-cluster = true
+reuse-cluster-auth = true
+# Advisory completion for MIGRATE's timeout argument; does not execute anything.
+migrate-timeout-ms = 5000

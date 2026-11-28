@@ -245,7 +245,11 @@ impl SettingKey {
                 "auto-cluster" | "history-per-server" | "encrypt-auth"
                 | "size-hints",
             ]
-            | ["keys-hints", "enabled"] => Kind::Boolean,
+            | ["keys-hints", "enabled"]
+            | [
+                "navigation",
+                "discover-cluster" | "prefer-cluster" | "reuse-cluster-auth",
+            ] => Kind::Boolean,
             [
                 "resp"
                 | "size-hint-threshold"
@@ -253,9 +257,12 @@ impl SettingKey {
                 | "size-hint-refresh-ms"
                 | "scan-hint-refresh-ms",
             ]
-            | ["keys-hints", "count" | "tick-ms"] => Kind::Integer,
+            | ["keys-hints", "count" | "tick-ms"]
+            | ["navigation", "migrate-timeout-ms"] => Kind::Integer,
             ["save-auth"] => Kind::SaveAuth,
-            ["prompt" | "alternate-prefix"] => Kind::String,
+            ["prompt" | "alternate-prefix"] | ["navigation", "shortcut"] => {
+                Kind::String
+            }
             ["theme", "inline-hint" | "size-hint" | "size-hint-warning"] => {
                 Kind::Color
             }
@@ -360,6 +367,21 @@ impl SettingKey {
     }
 
     fn default_value(&self, settings: &Settings) -> Result<String> {
+        if self.parts.first().is_some_and(|part| part == "navigation") {
+            let navigation = &settings.navigation;
+            return Ok(match self.parts[1].as_str() {
+                "shortcut" => navigation.shortcut.to_string(),
+                "discover-cluster" => navigation.discover_cluster.to_string(),
+                "prefer-cluster" => navigation.prefer_cluster.to_string(),
+                "reuse-cluster-auth" => {
+                    navigation.reuse_cluster_auth.to_string()
+                }
+                "migrate-timeout-ms" => {
+                    navigation.migrate_timeout_ms.to_string()
+                }
+                _ => unreachable!(),
+            });
+        }
         if self.parts == ["alternate-prefix"] {
             return Ok(format!("ctrl+{}", settings.alternate_prefix));
         }

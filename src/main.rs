@@ -13,6 +13,7 @@ mod history;
 mod input;
 mod locked_file;
 mod metadata;
+mod navigation;
 mod output;
 mod prompt;
 mod scan;
@@ -184,5 +185,10 @@ fn terminal_options(
         scan_refresh: config::refresh_interval(settings.scan_hint_refresh_ms),
         prompt: settings.prompt,
         theme: settings.theme,
+        navigation: std::sync::Arc::new(navigation::Navigation {
+            settings: settings.navigation,
+            instances: settings.instances,
+            resp: settings.resp,
+        }),
     }
 }

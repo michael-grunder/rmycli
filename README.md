@@ -12,7 +12,8 @@ cancellable `SCAN` requests. It also estimates `LRANGE` replies before execution
 and shows live reply-size hints such as `[3 members]` while typing.
 
 Common `redis-cli` connection, scripting, and output options are supported,
-including RESP3 and cluster redirects. Cluster-wide discovery, replication/RDB
+including RESP3, cluster redirects, and interactive server switching.
+Cluster-wide key discovery, replication/RDB
 transfers, and pre-execution confirmation for commands other than `LRANGE`
 are not implemented.
 See **Compatibility and limits** below for metadata and streaming limitations.
@@ -774,6 +775,7 @@ Command names are restricted to the live catalog when `COMMAND` succeeds.
 | Tab / Shift-Tab | Start completion / cycle through popup candidates |
 | Enter with popup open | Accept the candidate; does **not** execute |
 | Enter without popup | Submit the command |
+| Ctrl+X, then c | Choose a server; Esc restores the draft |
 | Ctrl+X, then Enter on `KEYS <pattern>` | Stream matching keys with `SCAN` (configurable prefix) |
 | Ctrl+Enter on `KEYS <pattern>` | Same alternate action on supporting terminals |
 | Hold Ctrl (with modifier-event support) | Show `[Ctrl]` in the prompt |
@@ -802,12 +804,13 @@ the search open. Duplicate commands appear once, newest first.
 Interactive history loads from `$XDG_CONFIG_HOME/rmycli_history`, normally
 `~/.config/rmycli_history`, and saves on exit. One JSON-lines file retains up to
 500 entries **total across all servers**, dropping the oldest saved entries.
-By default, only the initial endpoint's entries appear in Up/Down and Ctrl-R;
+By default, only the current endpoint's entries appear in Up/Down and Ctrl-R;
 databases and accounts on that endpoint share history. Endpoint matching uses
 the same transport, hostname, port, and socket-path rules as saved authentication.
-Redirects keep the initial endpoint's history. New commands from overlapping
-sessions merge with the latest file on exit, ordered by save time. Commands
-from another session become visible after restarting.
+Switches and redirects save pending history and load the new endpoint's history.
+New commands from overlapping sessions merge with the latest file on exit or
+endpoint change, ordered by save time. Commands from another session become
+visible after restarting or changing endpoints.
 
 Set top-level `history-per-server = false` in `rmycli.toml` to show all servers'
 entries together in Up/Down and Ctrl-R, in saved order. The default is `true`.
@@ -862,7 +865,8 @@ yet. With a completion popup open, either Enter only accepts the candidate
 and consumes the prefix; press the prefix again before Enter to scan.
 
 Ctrl+X is a one-shot prefix: release it, then press Enter. The prompt's `{ctrl}`
-field shows `[Alt]` while waiting. Any other key cancels the prefix and retains
+field shows `[Alt]` while waiting. The configured navigation key (`c` by
+default) opens server selection. Other keys cancel the prefix and retain
 its normal action; pressing Ctrl+X again, pasting, or changing focus also clears
 it. The prefix is inactive during history search, help, confirmations, and busy
 or streaming work. It uses ordinary control bytes and works through tmux with
@@ -929,6 +933,95 @@ has no suffix. Unix connections show the socket path instead of host and port.
 In-memory history is bounded to 500 commands. Pasting text never
 submits a command. Output retention is controlled by your terminal's scrollback
 settings; the application does not keep a separate transcript.
+
+## Switching servers and destination completion
+
+Press **Ctrl+X, then c** to choose a server without leaving the shell. Type a
+prefix and press Tab to narrow the list. Tab/Shift-Tab cycle candidates; Enter
+accepts one, and a second Enter connects. Esc or Ctrl-C restores the command
+and cursor you were editing. Your draft also returns after submitting a switch.
+The shortcut follows `alternate-prefix` and `navigation.shortcut`.
+
+The equivalent local command is `\connect`, abbreviated `\c`:
+
+```text
+\connect qa                         # Named instance from rmycli.toml
+\connect redis.example.com 6380      # New host and port
+\connect redis.example.com:6380
+\connect [::1]:6379
+\connect rediss://redis.example.com:6380
+\connect -                          # Previous successful connection
+\connect --cluster                  # Tab: only discovered cluster nodes
+\connect --all                      # Tab: all targets, alphabetically
+```
+
+These are interactive editor commands; they are not sent to Redis. Omit the
+inline comments when entering them. A bare `\connect` opens completion.
+Unknown names are errors; new hosts need an explicit port. Named instances are
+case-sensitive and take precedence over address syntax (except the reserved
+`-`, `--all`, and `--cluster` navigation controls). Quote names containing
+spaces. `\connect -` reconnects using the previous connection's settings; it
+is not a pool of suspended sockets.
+
+By default, Tab lists reachable-looking cluster peers first, then configured
+instances, endpoints in the saved credential store, and endpoints visited in
+this shell (up to 100). Cluster candidates include primaries and replicas;
+failed, disconnected, handshaking, and addressless nodes are omitted. Discovery
+uses the current node's view from [`CLUSTER NODES`][cluster-nodes], without
+probing each peer. Advertised addresses may still be unreachable from your
+machine. `--all` changes ordering; ordinary completion already includes all
+sources. `--cluster` restricts both suggestions and the submitted target to
+currently discovered peers.
+
+Topology and saved endpoint lookups run in the background on Tab. Navigation
+discovery is independent of the `auto-cluster` redirect setting. Editing or
+Esc cancels their results. A denied or unsupported cluster lookup leaves local
+suggestions available, and arbitrary host/port targets still work. Locked
+credential stores are not unlocked for suggestions. Large candidate lists use
+`--completion-threshold` confirmation. No key scan runs for destination fields.
+
+A switch opens and authenticates the new connection before replacing the old
+one. Failure or Ctrl-C during connection setup retains the old socket. Switches
+are refused during MULTI, WATCH, subscriptions, or streaming; finish that state
+first. Successful switches reload command metadata, update the prompt, discard
+old assistance results, and save/load endpoint history.
+
+Named instances use their configured database, protocol, TLS, and credentials,
+with the same defaults as startup. Other new endpoints start at database 0,
+use the global `resp`, and look up credentials for that endpoint. They do not
+inherit the source server's username or password. `rediss://host:port` enables
+TLS with system trust; credential URLs and URL database suffixes are not
+accepted here. A verified cluster peer inherits the current protocol and TLS
+configuration, including custom certificates, and by default its credentials.
+Set `reuse-cluster-auth = false` to use destination-specific saved credentials
+instead. Named instances always take precedence over cluster inheritance.
+Startup endpoint, authentication, database, and protocol CLI overrides do not
+carry over to unrelated destinations; timeouts, client name, cluster routing
+policy, and output preferences remain session-wide.
+
+These settings are optional and can be changed with `rmycli config set`, `get`,
+and `unset` (restart an open shell to load changes):
+
+```toml
+[navigation]
+shortcut = "c"                # Lowercase letter after the alternate prefix
+prefer-cluster = true         # false sorts all candidates alphabetically
+discover-cluster = true       # false disables CLUSTER NODES lookups
+reuse-cluster-auth = true     # Only verified peers inherit source credentials
+migrate-timeout-ms = 5000     # Suggested value, not an execution timeout
+```
+
+For [`MIGRATE`][migrate], Tab suggests actual destination **hosts**, then ports
+belonging to the entered host. It suggests database 0 plus configured instance
+databases matching that host/port, and the configured timeout value. Aliases
+are never inserted as hostnames and passwords are never suggested or copied
+into a command. Key positions and options such as `COPY`, `REPLACE`, `AUTH2`,
+and `KEYS` continue to use the server's command metadata and bounded key
+completion. Suggestions only edit the input; they never run a migration.
+The source Redis server must be able to reach the entered destination.
+
+[cluster-nodes]: https://redis.io/docs/latest/commands/cluster-nodes/
+[migrate]: https://redis.io/docs/latest/commands/migrate/
 
 ## Redis configuration parameter completion
 
@@ -1117,7 +1210,8 @@ socket cannot undo a command the server has already executed.
   the next word could be another key or the first ID. Suggestions are advisory,
   not command validation. Unrecognized option ordering may reduce argument hints.
 - A scan describes only the connected node and database. `-c` follows command
-  redirects; slot-map routing and cluster-wide discovery are not implemented.
+  redirects; slot-map routing and cluster-wide key discovery are not implemented.
+  Server navigation discovers cluster endpoints with `CLUSTER NODES`.
   Even a completed SCAN is not a snapshot of a changing keyspace.
 - Pub/Sub replies stream while the interactive prompt accepts further commands,
   including additional subscriptions. Redis enforces the allowed commands in

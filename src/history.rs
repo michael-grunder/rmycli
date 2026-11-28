@@ -42,6 +42,18 @@ impl Store {
         ))
     }
 
+    pub fn switch(
+        &mut self,
+        addr: &redis::ConnectionAddr,
+        per_server: bool,
+    ) -> io::Result<VecDeque<String>> {
+        self.save()?;
+        self.pending.clear();
+        let (store, history) = Self::open(self.path.clone(), addr, per_server)?;
+        *self = store;
+        Ok(history)
+    }
+
     pub fn remember(&mut self, line: &str) {
         if !persistable(line) {
             return;
@@ -205,6 +217,21 @@ mod tests {
             true,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn switching_history_saves_old_pending_and_tags_new_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let (mut store, _) = open(&path, 6379);
+        store.remember("GET old");
+        let other = redis::ConnectionAddr::Tcp("localhost".into(), 6380);
+        assert!(store.switch(&other, true).unwrap().is_empty());
+        store.remember("GET new");
+        let old = redis::ConnectionAddr::Tcp("localhost".into(), 6379);
+        assert_eq!(store.switch(&old, true).unwrap(), ["GET old"]);
+        assert_eq!(store.switch(&other, true).unwrap(), ["GET new"]);
+        assert_eq!(store.switch(&old, false).unwrap(), ["GET old", "GET new"]);
     }
 
     #[test]

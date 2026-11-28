@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Switch servers interactively with `\connect` / `\c`, or Ctrl+X then c.
+  Complete named instances, cluster peers, saved endpoints, and visited servers;
+  enter arbitrary host/port targets or `-` to return to the previous connection.
+  The shortcut preserves your draft, failed or cancelled connections retain
+  the old socket, and stateful sessions cannot switch accidentally.
+- Complete MIGRATE destinations by host and matching port, with configured
+  database and timeout suggestions. Cluster peers are prioritized by default;
+  navigation shortcuts, discovery, ordering, credential reuse, and the timeout
+  suggestion are configurable under `[navigation]`.
+
 - Complete Redis parameter names with Tab in `CONFIG GET` and `CONFIG SET`.
   Both accept prefixes and Redis globs for lookup, including `slowlog-*`.
 - Keep reply-size hints current while you pause on a line. Cheap counts such
@@ -28,6 +38,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Refresh per-server history when the endpoint changes, saving pending commands
+  with their original server before loading the destination's history.
+
 - `rmycli auth encrypt` now merges into an existing encrypted store instead of
   refusing, so enabling `encrypt-auth` before migrating no longer strands
   plaintext credentials. Conflicting passwords are reported by endpoint and
@@ -35,6 +48,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   it back, sets `encrypt-auth = true`, and offers to delete the plaintext file.
 
 ### Fixed
+
+- Make terminal fixtures portable to macOS: drain PTY output before closing
+  the slave, handle EOF, and keep temporary socket paths short. Update the
+  auth fixture for the existing plaintext-deletion confirmation.
+
+- Keep the CONFIG completion glob fixture specific to `slowlog-max-len` on
+  Redis versions that also expose `slowlog-entry-max-string-len`.
 
 - Fix the macOS distribution workflow's `lipo` argument order so it can
   verify both architectures before signing and packaging the universal binary.

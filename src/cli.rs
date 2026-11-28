@@ -480,7 +480,7 @@ mod tests {
     }
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, clap::Args)]
 #[group(multiple = true)]
 pub struct TlsOptions {
     /// PEM CA bundle; otherwise use system trust roots
@@ -501,7 +501,7 @@ pub struct TlsOptions {
 }
 
 impl TlsOptions {
-    fn apply(
+    pub fn apply(
         &self,
         info: &mut redis::ConnectionInfo,
     ) -> Result<

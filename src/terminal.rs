@@ -468,6 +468,7 @@ pub struct Options {
     pub prompt: Prompt,
     pub alternate_prefix: char,
     pub theme: Theme,
+    pub navigation: Arc<crate::navigation::Navigation>,
 }
 
 /// What a line's size hint measures, kept so refreshes can repeat it.
@@ -519,6 +520,9 @@ struct App {
     listing: Option<Arc<AtomicBool>>,
     control_keys: [bool; 2],
     alternate_pending: bool,
+    jump_draft: Option<(String, usize)>,
+    server_candidates: Option<Vec<String>>,
+    known_servers: Vec<crate::navigation::Endpoint>,
     completion_span: Range<usize>,
     pending: Pending,
     /// The line a size hint was last requested for; cleared on invalidation.
@@ -564,6 +568,9 @@ pub fn run(session: Session, options: Options) -> io::Result<()> {
         listing: None,
         control_keys: [false; 2],
         alternate_pending: false,
+        jump_draft: None,
+        server_candidates: None,
+        known_servers: Vec::new(),
         completion_span: 0..0,
         pending: Pending::default(),
         size_requested: None,
@@ -700,6 +707,7 @@ impl App {
     fn invalidate(&mut self) {
         self.workers.invalidate();
         self.popup = None;
+        self.server_candidates = None;
         self.help = None;
         self.scan = None;
         self.pending = Pending::default();
@@ -831,6 +839,144 @@ impl App {
         let _ = self.workers.assistance.send(assistance);
     }
 
+    fn update_config(&mut self, config: Config) {
+        if config.info.addr() != self.config.info.addr() {
+            if let Some(endpoint) =
+                crate::navigation::Endpoint::from_addr(self.config.info.addr())
+                && !self.known_servers.contains(&endpoint)
+            {
+                self.known_servers.push(endpoint);
+                if self.known_servers.len() > 100 {
+                    self.known_servers.remove(0);
+                }
+            }
+            if let Some(store) = &mut self.editor.history_store {
+                match store
+                    .switch(config.info.addr(), self.options.history_per_server)
+                {
+                    Ok(history) => self.editor.history = history,
+                    Err(error) => {
+                        self.log([format!(
+                            "Cannot switch history: {error}; history disabled"
+                        )]);
+                        self.editor.history_store = None;
+                        self.editor.history.clear();
+                    }
+                }
+            }
+            self.editor.history_index = None;
+            self.editor.draft.clear();
+        }
+        self.config = config;
+    }
+
+    fn restore_jump(&mut self) -> bool {
+        if let Some((line, cursor)) = self.jump_draft.take() {
+            self.invalidate();
+            self.editor.line = line;
+            self.editor.cursor = cursor;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start_jump(&mut self) {
+        if !matches!(self.mode, Mode::Ready | Mode::Disconnected) {
+            self.status =
+                "Finish MULTI, WATCH, or subscriptions before switching".into();
+            return;
+        }
+        self.invalidate();
+        if self.jump_draft.is_none() {
+            self.jump_draft =
+                Some((self.editor.line.clone(), self.editor.cursor));
+        }
+        self.editor.line = "\\connect ".into();
+        self.editor.cursor = self.editor.line.len();
+        self.complete(false);
+    }
+
+    fn server_completions(
+        &mut self,
+        peers: &[crate::navigation::Endpoint],
+        known: &[crate::navigation::Endpoint],
+    ) {
+        let ctx = input::context(&self.editor.line, self.editor.cursor);
+        let candidates = self
+            .options
+            .navigation
+            .candidates(&self.editor.line, &ctx, peers, known)
+            .into_iter()
+            .map(|value| {
+                input::quote_like(
+                    &value,
+                    &self.editor.line[ctx.replace.clone()],
+                )
+            })
+            .collect::<Vec<_>>();
+        self.status = if crate::navigation::is_connect(&self.editor.line) {
+            "Servers: cluster peers, instances, saved and visited endpoints; --all / --cluster; - goes back"
+        } else {
+            "MIGRATE destination suggestions; source server must reach the target"
+        }.into();
+        if candidates.len() > self.options.limits.threshold {
+            self.status = format!(
+                "{} candidates • Show candidates? [y/N]",
+                candidates.len()
+            );
+            self.server_candidates = Some(candidates);
+        } else {
+            self.show_candidates(candidates, self.jump_draft.is_none());
+        }
+    }
+
+    fn on_executed(&mut self, event: Event) {
+        let Event::Executed {
+            lines,
+            config,
+            allowed,
+            streaming,
+            subscribed,
+            client_id,
+            connected,
+        } = event
+        else {
+            unreachable!()
+        };
+
+        let summary = self.listing.take().map(|cancelled| {
+            if cancelled.load(Ordering::Relaxed) || !lines.is_empty() {
+                "(scan stopped; partial results)"
+            } else {
+                "(scan complete)"
+            }
+        });
+        self.log(lines);
+        if let Some(summary) = summary {
+            self.log([summary.into()]);
+        }
+        self.update_config(config);
+        self.client_id = client_id;
+        self.busy_until = None;
+        self.mode = match (connected, streaming, subscribed, allowed) {
+            (false, ..) => Mode::Disconnected,
+            (_, true, ..) => Mode::Streaming,
+            (_, _, true, _) => Mode::Subscribed,
+            (_, _, _, true) => Mode::Ready,
+            _ => Mode::Stateful,
+        };
+        self.status = if connected {
+            if allowed || streaming {
+                String::new()
+            } else {
+                "Background assistance paused for session state".into()
+            }
+        } else {
+            "Connection lost; command was not retried.".into()
+        };
+    }
+
     fn on_worker(&mut self, event: Event) {
         match event {
             Event::Connected {
@@ -843,50 +989,11 @@ impl App {
                 self.status.clear();
                 self.busy_until = None;
                 self.catalog = *catalog;
-                self.config = config;
+                self.update_config(config);
                 self.client_id = client_id;
                 self.mode = Mode::Ready;
             }
-            Event::Executed {
-                lines,
-                config,
-                allowed,
-                streaming,
-                subscribed,
-                client_id,
-                connected,
-            } => {
-                let summary = self.listing.take().map(|cancelled| {
-                    if cancelled.load(Ordering::Relaxed) || !lines.is_empty() {
-                        "(scan stopped; partial results)"
-                    } else {
-                        "(scan complete)"
-                    }
-                });
-                self.log(lines);
-                if let Some(summary) = summary {
-                    self.log([summary.into()]);
-                }
-                self.config = config;
-                self.client_id = client_id;
-                self.busy_until = None;
-                self.mode = match (connected, streaming, subscribed, allowed) {
-                    (false, ..) => Mode::Disconnected,
-                    (_, true, ..) => Mode::Streaming,
-                    (_, _, true, _) => Mode::Subscribed,
-                    (_, _, _, true) => Mode::Ready,
-                    _ => Mode::Stateful,
-                };
-                self.status = if connected {
-                    if allowed || streaming {
-                        String::new()
-                    } else {
-                        "Background assistance paused for session state".into()
-                    }
-                } else {
-                    "Connection lost; command was not retried.".into()
-                };
-            }
+            event @ Event::Executed { .. } => self.on_executed(event),
             Event::Output(lines) => {
                 if !self
                     .listing
@@ -904,6 +1011,23 @@ impl App {
                 self.busy_until = None;
                 self.status = message;
                 self.mode = Mode::Disconnected;
+            }
+            Event::Servers {
+                generation,
+                peers,
+                known,
+            } if generation == self.workers.current() => {
+                let mut known = known;
+                known.extend(self.known_servers.clone());
+                let current = crate::navigation::Endpoint::from_addr(
+                    self.config.info.addr(),
+                );
+                let peers: Vec<_> = peers
+                    .into_iter()
+                    .filter(|peer| Some(peer) != current.as_ref())
+                    .collect();
+                known.retain(|endpoint| Some(endpoint) != current.as_ref());
+                self.server_completions(&peers, &known);
             }
             Event::Discovered { generation, result }
                 if generation == self.workers.current() =>
@@ -950,6 +1074,38 @@ impl App {
         }
     }
 
+    fn navigation_key(&mut self, key: KeyEvent, alternate: bool) -> bool {
+        if self.jump_draft.is_some()
+            && (key.code == KeyCode::Esc
+                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && key.code == KeyCode::Char('c')))
+        {
+            self.restore_jump();
+            return true;
+        }
+        if alternate
+            && key.modifiers.is_empty()
+            && key.code
+                == KeyCode::Char(self.options.navigation.settings.shortcut)
+        {
+            self.start_jump();
+            return true;
+        }
+        if key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char(self.options.alternate_prefix)
+        {
+            self.alternate_pending = (key.kind == KeyEventKind::Repeat
+                || !alternate)
+                && self.mode != Mode::Busy
+                && self.pending.confirmation.is_none()
+                && self.scan.is_none()
+                && self.server_candidates.is_none()
+                && self.help.is_none();
+            return true;
+        }
+        false
+    }
+
     fn on_key(&mut self, key: KeyEvent) -> bool {
         let key = apply_caps_lock(key);
         self.update_control(key);
@@ -967,15 +1123,7 @@ impl App {
         if self.history_search.is_some() {
             return self.search_key(key);
         }
-        if key.modifiers == KeyModifiers::CONTROL
-            && key.code == KeyCode::Char(self.options.alternate_prefix)
-        {
-            self.alternate_pending = (key.kind == KeyEventKind::Repeat
-                || !alternate)
-                && self.mode != Mode::Busy
-                && self.pending.confirmation.is_none()
-                && self.scan.is_none()
-                && self.help.is_none();
+        if self.navigation_key(key, alternate) {
             return false;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1204,6 +1352,14 @@ impl App {
     }
 
     fn confirm_key(&mut self, code: KeyCode) -> bool {
+        if let Some(candidates) = self.server_candidates.take() {
+            if matches!(code, KeyCode::Char('y' | 'Y')) {
+                self.show_candidates(candidates, false);
+            } else {
+                self.invalidate();
+            }
+            return true;
+        }
         if self.pending.confirmation.is_some() {
             if matches!(code, KeyCode::Char('y' | 'Y')) {
                 if let Some(args) = self.pending.decide(true) {
@@ -1259,6 +1415,27 @@ impl App {
         self.invalidate();
         let ctx = input::context(&self.editor.line, self.editor.cursor);
         self.completion_span = ctx.replace.clone();
+        if crate::navigation::completes(&self.editor.line, &ctx) {
+            if self.mode == Mode::Ready
+                && (crate::navigation::is_connect(&self.editor.line)
+                    || ctx.index <= 2)
+            {
+                self.status =
+                    "Looking up servers… Esc or editing cancels".into();
+                let _ = self.workers.assistance.send(Assistance::Servers {
+                    generation: self.workers.current(),
+                    config: self.config.clone(),
+                    discover_cluster: self
+                        .options
+                        .navigation
+                        .settings
+                        .discover_cluster,
+                });
+            } else {
+                self.server_completions(&[], &self.known_servers.clone());
+            }
+            return;
+        }
         if let Some(pattern) = hints::config_parameter_pattern(&ctx) {
             if self.mode == Mode::Ready {
                 self.status = "Looking up configuration parameters…".into();
@@ -1414,6 +1591,16 @@ impl App {
             return false;
         }
         self.invalidate();
+        if matches!(args[0].as_slice(), b"\\connect" | b"\\c") {
+            self.connect_command(args);
+            return false;
+        }
+        if self.jump_draft.is_some() {
+            self.status =
+                "Use \\connect to choose a server, or Esc to restore the draft"
+                    .into();
+            return false;
+        }
         if args[0] == b"\\auth" {
             self.auth_command(&args);
             return false;
@@ -1431,26 +1618,7 @@ impl App {
             return false;
         }
         if alternate && args[0].eq_ignore_ascii_case(b"KEYS") {
-            if args.len() != 2 {
-                self.status = format!(
-                    "Usage: KEYS <pattern> (Ctrl+{}, Enter to scan)",
-                    self.options.alternate_prefix.to_ascii_uppercase()
-                );
-                return false;
-            }
-            if self.mode != Mode::Ready {
-                self.status =
-                    "Alternate KEYS is unavailable during MULTI, WATCH, or subscriptions"
-                        .into();
-                return false;
-            }
-            let cancelled = Arc::new(AtomicBool::new(false));
-            self.listing = Some(Arc::clone(&cancelled));
-            self.start_execution(Execution::Scan {
-                pattern: args.remove(1),
-                cancelled,
-            });
-            self.status = "Scanning keys… Ctrl-C stops the scan".into();
+            self.scan_command(args);
             return false;
         }
         if self.mode == Mode::Ready
@@ -1468,6 +1636,61 @@ impl App {
             self.execute(args);
         }
         false
+    }
+
+    fn scan_command(&mut self, mut args: Vec<Vec<u8>>) {
+        if args.len() != 2 {
+            self.status = format!(
+                "Usage: KEYS <pattern> (Ctrl+{}, Enter to scan)",
+                self.options.alternate_prefix.to_ascii_uppercase()
+            );
+            return;
+        }
+        if self.mode != Mode::Ready {
+            self.status =
+                    "Alternate KEYS is unavailable during MULTI, WATCH, or subscriptions"
+                        .into();
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.listing = Some(Arc::clone(&cancelled));
+        self.start_execution(Execution::Scan {
+            pattern: args.remove(1),
+            cancelled,
+        });
+        self.status = "Scanning keys… Ctrl-C stops the scan".into();
+    }
+
+    fn connect_command(&mut self, args: Vec<Vec<u8>>) {
+        if !matches!(self.mode, Mode::Ready | Mode::Disconnected) {
+            self.status =
+                "Finish MULTI, WATCH, or subscriptions before switching".into();
+            return;
+        }
+        if args.len() == 1
+            || (args.len() == 2
+                && matches!(args[1].as_slice(), b"--all" | b"--cluster"))
+        {
+            self.editor.line.push(' ');
+            self.editor.cursor = self.editor.line.len();
+            self.complete(false);
+            return;
+        }
+        let Ok(args) = args
+            .into_iter()
+            .skip(1)
+            .map(String::from_utf8)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            self.status = "Connection targets must be UTF-8".into();
+            return;
+        };
+        self.start_execution(Execution::Connect {
+            args,
+            navigation: Arc::clone(&self.options.navigation),
+        });
+        self.restore_jump();
+        self.status = "Connecting… Ctrl-C cancels; current connection is retained on failure".into();
     }
 
     fn auth_command(&mut self, args: &[Vec<u8>]) {
@@ -1563,6 +1786,8 @@ impl App {
             "Tab / Shift-Tab: cycle; Enter: accept candidate (press again to execute)".into(),
             format!("Ctrl+{}, Enter (or Ctrl+Enter) on KEYS <pattern>: stream SCAN batches; Ctrl-C stops without disconnecting",
                 self.options.alternate_prefix.to_ascii_uppercase()),
+            format!("Ctrl+{}, {}: choose a server; Esc restores the draft", self.options.alternate_prefix.to_ascii_uppercase(), self.options.navigation.settings.shortcut),
+            "\\connect (or \\c) [--all|--cluster] name|host:port|host port|-: switch server; - goes back".into(),
             "Ctrl-C while subscribed: UNSUBSCRIBE from all ordinary channels; keep the connection".into(),
             "Ctrl-R: fuzzy history search; 'term: exact substring; Enter: recall; Esc/Ctrl-C: restore draft".into(),
             "Esc: cancel completion; arrows / Ctrl-A/E/U/K: edit; Up/Down: history".into(),
@@ -2048,6 +2273,146 @@ mod tests {
         assert!(!safe("a\x1b[2J").contains('\x1b'));
     }
 
+    #[test]
+    fn server_shortcut_restores_draft_and_respects_session_guards() {
+        let (mut app, mut executed) = test_app();
+        Arc::get_mut(&mut app.options.navigation)
+            .unwrap()
+            .settings
+            .shortcut = 'j';
+        app.editor.cursor = 3;
+        let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let jump = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+        app.on_key(prefix);
+        app.on_key(jump);
+        assert_eq!(app.editor.line, "\\connect ");
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.editor.line, "GET a");
+        assert_eq!(app.editor.cursor, 3);
+        assert!(executed.try_recv().is_err());
+        for mode in [Mode::Stateful, Mode::Subscribed] {
+            app.mode = mode;
+            app.on_key(prefix);
+            app.on_key(jump);
+            assert!(app.jump_draft.is_none());
+            assert_eq!(app.editor.line, "GET a");
+            assert!(executed.try_recv().is_err());
+        }
+        app.mode = Mode::Ready;
+        app.on_key(prefix);
+        app.on_key(jump);
+        app.editor.insert("host 7000");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.editor.line, "GET a");
+        assert_eq!(app.editor.cursor, 3);
+        let Execution::Connect { args, .. } = executed.try_recv().unwrap()
+        else {
+            panic!("expected switch")
+        };
+        assert_eq!(args, ["host", "7000"]);
+    }
+
+    #[test]
+    fn local_connect_never_sends_to_redis_and_blocks_stateful_switches() {
+        for command in
+            ["\\connect 'qa instance'", "\\c host 7001", "\\connect -"]
+        {
+            let (mut app, mut executed) = test_app();
+            app.editor.line = command.into();
+            app.editor.cursor = command.len();
+            assert!(!app.submit(false));
+            assert!(matches!(
+                executed.try_recv().unwrap(),
+                Execution::Connect { .. }
+            ));
+        }
+        for mode in [Mode::Stateful, Mode::Subscribed] {
+            let (mut app, mut executed) = test_app();
+            app.mode = mode;
+            app.editor.line = "\\connect qa".into();
+            app.editor.cursor = app.editor.line.len();
+            app.submit(false);
+            assert!(executed.try_recv().is_err());
+            assert_eq!(app.editor.line, "\\connect qa");
+        }
+    }
+
+    #[test]
+    fn server_completion_preserves_quoting_suffix_and_never_executes() {
+        let (mut app, mut executed) = test_app();
+        app.editor.line = "MIGRATE 'ho' 7001 '' 0 5000 KEYS key".into();
+        app.editor.cursor = "MIGRATE 'ho".len();
+        app.complete(false);
+        app.on_worker(Event::Servers {
+            generation: app.workers.current(),
+            peers: vec![
+                crate::navigation::Endpoint::parse("host:7001").unwrap(),
+            ],
+            known: Vec::new(),
+        });
+        assert_eq!(app.editor.line, "MIGRATE 'host' 7001 '' 0 5000 KEYS key");
+        assert!(executed.try_recv().is_err());
+        app.editor.line = "\\connect ".into();
+        app.editor.cursor = app.editor.line.len();
+        app.complete(false);
+        app.on_worker(Event::Servers {
+            generation: app.workers.current(),
+            peers: vec![
+                crate::navigation::Endpoint::parse("host:7001").unwrap(),
+                crate::navigation::Endpoint::parse("host:7002").unwrap(),
+            ],
+            known: Vec::new(),
+        });
+        assert!(app.popup.is_some());
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(executed.try_recv().is_err());
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            executed.try_recv().unwrap(),
+            Execution::Connect { .. }
+        ));
+    }
+
+    #[test]
+    fn server_lists_confirm_threshold_and_discard_stale_results() {
+        let (mut app, mut executed) = test_app();
+        app.editor.line = "MIGRATE ".into();
+        app.editor.cursor = app.editor.line.len();
+        app.options.limits.threshold = 1;
+        let peers = vec![
+            crate::navigation::Endpoint::parse("a:7000").unwrap(),
+            crate::navigation::Endpoint::parse("b:7000").unwrap(),
+        ];
+        app.complete(false);
+        app.on_worker(Event::Servers {
+            generation: app.workers.current(),
+            peers: peers.clone(),
+            known: Vec::new(),
+        });
+        assert!(app.server_candidates.is_some());
+        assert!(app.popup.is_none());
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(app.editor.line, "MIGRATE ");
+        app.complete(false);
+        app.on_worker(Event::Servers {
+            generation: app.workers.current(),
+            peers: peers.clone(),
+            known: Vec::new(),
+        });
+        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(app.popup.is_some());
+        let stale = app.workers.current();
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.on_worker(Event::Servers {
+            generation: stale,
+            peers,
+            known: Vec::new(),
+        });
+        assert!(app.popup.is_none());
+        assert_eq!(app.editor.line, "MIGRATE z");
+        assert!(executed.try_recv().is_err());
+    }
+
     fn test_app() -> (App, tokio::sync::mpsc::UnboundedReceiver<Execution>) {
         use redis::IntoConnectionInfo;
         use std::sync::{Arc, atomic::AtomicU64, mpsc};
@@ -2092,6 +2457,9 @@ mod tests {
             listing: None,
             control_keys: [false; 2],
             alternate_pending: false,
+            jump_draft: None,
+            server_candidates: None,
+            known_servers: Vec::new(),
             completion_span: 4..5,
             pending: Pending {
                 args: Some(vec![b"GET".to_vec(), b"a".to_vec()]),
@@ -2117,6 +2485,11 @@ mod tests {
                 )
                 .unwrap(),
                 theme: Theme::default(),
+                navigation: Arc::new(crate::navigation::Navigation {
+                    settings: crate::navigation::Settings::default(),
+                    instances: std::collections::BTreeMap::new(),
+                    resp: 2,
+                }),
             },
         };
         (app, executed)

@@ -120,6 +120,8 @@ class Terminal:
 
     def read(self):
         chunk = os.read(self.master, 65536)
+        if not chunk:
+            raise OSError(errno.EIO, "PTY closed")
         queries = self.screen_data.count(b"\x1b[6n")
         self.data += chunk
         self.screen_data += chunk
@@ -164,11 +166,22 @@ class Terminal:
     def close(self):
         if self.process.poll() is None:
             os.write(self.master, b"\x04")
-            try:
-                self.process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+            deadline = time.monotonic() + 3
+            # Drain redraws while exiting: macOS PTYs have small buffers.
+            while self.process.poll() is None and time.monotonic() < deadline:
+                if select.select([self.master], [], [], 0.05)[0]:
+                    try:
+                        self.read()
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+                        break
+            if self.process.poll() is None:
+                try:
+                    self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
         while select.select([self.master], [], [], 0)[0]:
             try:
                 self.read()
@@ -177,10 +190,10 @@ class Terminal:
                     raise
                 break
         os.close(self.master)
-        assert self.process.returncode == 0
+        assert self.process.returncode == 0, (self.process.returncode, self.data[-2000:])
 
 
-def auth_command(directory, action, prompts=(), success=True):
+def auth_command(directory, action, prompts=(), success=True, confirmations=()):
     master, slave = pty.openpty()
     process = subprocess.Popen(
         [str(BINARY), "auth", action], stdin=slave, stdout=slave, stderr=slave,
@@ -188,7 +201,6 @@ def auth_command(directory, action, prompts=(), success=True):
                 if k not in ("REDIS_URL", "REDISCLI_AUTH")},
              "XDG_CONFIG_HOME": str(directory), "XDG_CONFIG_DIRS": str(directory)},
     )
-    os.close(slave)
     data = b""
     try:
         for label, secret in prompts:
@@ -201,10 +213,21 @@ def auth_command(directory, action, prompts=(), success=True):
             # Hidden prompts must disable kernel echo before accepting input.
             assert not termios.tcgetattr(master)[3] & termios.ECHO
             os.write(master, secret + b"\r")
+        for label, answer in confirmations:
+            deadline = time.monotonic() + 5
+            while label.encode() not in data:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f"Missing {label!r}: {data!r}"
+                if select.select([master], [], [], remaining)[0]:
+                    data += os.read(master, 65536)
+            os.write(master, answer + b"\r")
         process.wait(timeout=5)
         while select.select([master], [], [], 0)[0]:
             try:
-                data += os.read(master, 65536)
+                chunk = os.read(master, 65536)
+                if not chunk:
+                    break
+                data += chunk
             except OSError as error:
                 if error.errno != errno.EIO:
                     raise
@@ -218,6 +241,7 @@ def auth_command(directory, action, prompts=(), success=True):
         if process.poll() is None:
             process.kill()
             process.wait()
+        os.close(slave)
         os.close(master)
 
 
@@ -233,13 +257,13 @@ def encrypted_auth_smoke(directory, socket, settings, terminals):
     result = auth_command(directory, "encrypt", [
         ("New master passphrase: ", b"first-master-secret"),
         ("Confirm master passphrase: ", b"first-master-secret"),
-    ])
+    ], confirmations=[("[Y/n] ", b"n")])
     assert str(plaintext).encode() in result and b"unencrypted" in result
     assert plaintext.read_bytes() == original
     assert encrypted.stat().st_mode & 0o777 == 0o600
     assert encrypted.parent.stat().st_mode & 0o777 == 0o700
     assert b"qa-test-secret" not in encrypted.read_bytes()
-    auth_command(directory, "encrypt", success=False)
+    auth_command(directory, "encrypt", [("Master passphrase: ", b"wrong-master")], success=False)
     auth_command(directory, "passwd", [("Master passphrase: ", b"wrong-master")], success=False)
 
     # Detection works with encrypt-auth unset and the plaintext copy present.
@@ -314,6 +338,7 @@ def config_terminal_output(path, *args, no_color=None):
     env.update(TERM="xterm-256color", REDIS_URL="invalid-url-not-used-by-config")
     if no_color is not None:
         env["NO_COLOR"] = no_color
+    data = b""
     try:
         result = subprocess.run(
             [str(BINARY), "config", "--config", str(path), *args],
@@ -321,21 +346,15 @@ def config_terminal_output(path, *args, no_color=None):
             env=env, timeout=5,
         )
         assert result.returncode == 0, result.stderr
-    finally:
-        os.close(slave)
-    data = b""
-    try:
-        while True:
-            try:
-                chunk = os.read(master, 65536)
-            except OSError as error:
-                if error.errno != errno.EIO:
-                    raise
-                break
+        # macOS may discard unread PTY output when the last slave closes.
+        # The command has exited, so drain available output before closing it.
+        while select.select([master], [], [], 0.1)[0]:
+            chunk = os.read(master, 65536)
             if not chunk:
                 break
             data += chunk
     finally:
+        os.close(slave)
         os.close(master)
     return data
 
@@ -446,8 +465,59 @@ def tmux_history(socket, directory, redis):
         subprocess.run([*tmux, "kill-server"], env=env, capture_output=True, check=False)
 
 
+def navigation_smoke(directory, source_socket, terminals):
+    """Switch with the real editor; completion must never submit a command."""
+    with sockets.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    target_dir = Path(directory) / "navigation-target"
+    target_dir.mkdir()
+    target_socket = str(target_dir / "redis.sock")
+    server = subprocess.Popen(
+        ["redis-server", "--port", str(port), "--save", "", "--appendonly", "no",
+         "--unixsocket", target_socket, "--dir", str(target_dir)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not Path(target_socket).exists():
+            assert time.monotonic() < deadline, "navigation Redis did not start"
+            time.sleep(0.01)
+        settings = Path(directory) / "navigation.toml"
+        settings.write_text(
+            f"[instances.qa]\nhost = '127.0.0.1'\nport = {port}\ndb = 3\n"
+            "[navigation]\ndiscover-cluster = false\n"
+        )
+        terminal = Terminal(source_socket, "--config", str(settings))
+        terminals.append(terminal)
+        terminal.send(b"GET draft\x18c")
+        terminal.expect("\\connect ")
+        terminal.send(b"\x1b")
+        terminal.expect_frame(lambda f: "GET draft" in f.row(f.y), "navigation restores draft")
+        terminal.send(b"\x15\\connect q\t")
+        terminal.expect_frame(lambda f: "\\connect qa" in f.row(f.y), "instance completion")
+        terminal.send(b"\r")
+        terminal.expect_frame(lambda f: f"127.0.0.1:{port}[3]" in f.row(f.y), "switch to instance database")
+        terminal.send(b"SET switched yes\r")
+        terminal.expect_frame(lambda f: f.row(f.y - 1) == "OK", "command on destination")
+        assert subprocess.check_output(["redis-cli", "-s", target_socket, "-n", "3", "GET", "switched"]).strip() == b"yes"
+        terminal.send(b"\\connect missing\r")
+        terminal.expect("connection unchanged")
+        terminal.send(b"PING\r")
+        terminal.expect_frame(lambda f: f.row(f.y - 1) == "PONG", "old connection survives failed switch")
+        terminal.send(b"\\connect -\r")
+        terminal.expect_frame(lambda f: source_socket in f.row(f.y), "previous server")
+        terminal.send(b"MIGRATE 127.0.0.1 \t")
+        terminal.expect_frame(lambda f: f"MIGRATE 127.0.0.1 {port}" in f.row(f.y), "matching destination port")
+        terminal.send(b"\x15PING\r")
+        terminal.expect_frame(lambda f: f.row(f.y - 1) == "PONG", "completion did not execute migration")
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
+
+
 def main():
-    with tempfile.TemporaryDirectory(prefix="rmycli-terminal-") as directory:
+    with tempfile.TemporaryDirectory(prefix="rmycli-terminal-", dir="/tmp") as directory:
         settings_path = Path(directory) / "preview.toml"
         preview = config_terminal_output(settings_path, "set", "theme.inline-hint", "#12abef")
         assert b"#12abef  \x1b[38;2;18;171;239msample text\x1b[0m" in preview
@@ -481,6 +551,7 @@ def main():
             while not Path(socket).exists():
                 assert time.monotonic() < deadline, "Redis did not start"
                 time.sleep(0.01)
+            navigation_smoke(directory, socket, terminals)
             redis("RPUSH", "list:a", "a", "b", "c")
             redis("RPUSH", "list:b", "d", "e", "f")
             redis("SET", "list:not-a-list", "string")
@@ -664,8 +735,8 @@ def main():
             bottom.send(b"lrange\x1bOP")
             bottom.expect_frame(lambda f: "┌ Help" in f.row(f.y + 1), "current command help")
             bottom.send(b"\x1b[6~")
-            bottom.expect_frame(lambda f: "Connected" in "".join(f.row(y) for y in range(35)),
-                                "scrolling command help reaches connection details")
+            bottom.expect_frame(lambda f: "Ctrl-R: fuzzy history search" in "".join(f.row(y) for y in range(35)),
+                                "scrolling command help reaches editor shortcuts")
             bottom.send(b"\x1b")
             bottom.expect_frame(lambda f: f.hint_is_inline("lrange", " key start stop"),
                                 "help dismissal preserves the draft and inline hint")
