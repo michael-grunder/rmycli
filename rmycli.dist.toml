@@ -84,8 +84,11 @@ scan-hint-refresh-ms = 5000
 # Encrypt saved credentials in ~/.config/rmycli/auth.enc (under XDG_CONFIG_HOME).
 # Prompts for a master passphrase when needed; requires terminal stdin.
 # Existing encrypted files are detected even when this is false.
-# Migrate an existing plaintext auth file with: rmycli auth encrypt
-# Migration retains the original file and warns you to delete it after testing.
+# Switch existing plaintext credentials to encrypted storage with:
+#   rmycli auth encrypt
+# It merges accounts, verifies the encrypted file, sets encrypt-auth = true,
+# and asks whether to delete the plaintext copy. Switch back to plaintext with:
+#   rmycli auth decrypt
 # Change the master passphrase with: rmycli auth passwd
 # In the shell: \auth lock, \auth unlock, \auth passwd.
 # This setting does not enable saving or encrypt passwords in [instances].

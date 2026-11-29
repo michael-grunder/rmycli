@@ -140,7 +140,7 @@ impl AuthFile {
             };
             for (name, (user, password)) in server.credentials() {
                 if !target.credentials().contains_key(name) {
-                    target.add(user, password);
+                    target.set(user, password);
                 }
             }
             if target.default_user.is_none() {
@@ -216,19 +216,30 @@ impl Server {
         accounts
     }
 
-    /// Add an account whose name is not yet saved for this endpoint.
-    fn add(&mut self, user: Option<&str>, password: &str) {
+    /// Insert or update an account while keeping legacy password-only entries
+    /// distinct from explicit named ACL accounts.
+    fn set(&mut self, user: Option<&str>, password: &str) {
         let password = Zeroizing::new(password.to_owned());
-        if let Some(user) = user {
-            self.users.insert(user.to_owned(), password);
+        if let Some(name) = user {
+            if self.password.is_some()
+                && self.user.as_deref().unwrap_or("default") == name
+            {
+                self.user = None;
+                self.password = None;
+            }
+            self.users.insert(name.to_owned(), password);
             return;
         }
-        // A password-only account replaces the legacy single-account slot;
-        // its previous named account moves to the users table.
-        if let Some(old) = self.password.take() {
-            let old_user = self.user.take().unwrap_or_else(|| "default".into());
-            self.users.insert(old_user, old);
+        // A password-only account owns the legacy slot; preserve any other
+        // legacy named user by moving it into the users table.
+        if let Some(old_password) = self.password.take()
+            && let Some(old_user) = self.user.take()
+            && old_user != "default"
+        {
+            self.users.insert(old_user, old_password);
         }
+        self.user = None;
+        self.users.remove("default");
         self.password = Some(password);
     }
 
@@ -332,35 +343,27 @@ impl Store {
     }
 
     pub fn unlock(&self) -> io::Result<()> {
-        if let Some(vault) = &self.vault {
-            vault
-                .lock()
-                .map_err(|_| io::Error::other("credential store unavailable"))?
+        if self.vault.is_some() {
+            self.vault()?
                 .unlock(&self.path, |create| self.prompt(create))?;
         }
         Ok(())
     }
 
     pub fn lock(&self) -> io::Result<()> {
-        let vault = self.vault.as_ref().ok_or_else(|| {
-            io::Error::other("credential storage is not encrypted")
-        })?;
-        vault
-            .lock()
-            .map_err(|_| io::Error::other("credential store unavailable"))?
-            .lock();
+        self.vault()?.lock();
         Ok(())
     }
 
     pub fn change_passphrase(&self) -> io::Result<()> {
-        let vault = self.vault.as_ref().ok_or_else(|| {
-            io::Error::other("credential storage is not encrypted")
-        })?;
+        if self.vault.is_none() {
+            return Err(io::Error::other(
+                "credential storage is not encrypted",
+            ));
+        }
         self.unlock()?;
         let passphrase = self.prompt(true)?;
-        vault
-            .lock()
-            .map_err(|_| io::Error::other("credential store unavailable"))?
+        self.vault()?
             .change_passphrase(&self.path, passphrase.as_bytes())
     }
 
@@ -470,10 +473,8 @@ impl Store {
 
     /// Endpoint suggestions never unlock a vault or expose credentials.
     pub fn endpoints(&self) -> io::Result<Vec<crate::navigation::Endpoint>> {
-        let file = if let Some(vault) = &self.vault {
-            let vault = vault.lock().map_err(|_| {
-                io::Error::other("credential store unavailable")
-            })?;
+        let file = if self.vault.is_some() {
+            let vault = self.vault()?;
             let Ok(file) = vault.file() else {
                 return Ok(Vec::new());
             };
@@ -513,7 +514,7 @@ impl Store {
         if info.redis_settings().password().is_some() {
             return Ok(());
         }
-        if let Some(vault) = &self.vault {
+        if self.vault.is_some() {
             // A missing encrypted file has no credentials to unlock yet.
             match std::fs::symlink_metadata(&self.path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -523,9 +524,7 @@ impl Store {
                 Ok(_) => {}
             }
             self.unlock()?;
-            let vault = vault.lock().map_err(|_| {
-                io::Error::other("credential store unavailable")
-            })?;
+            let vault = self.vault()?;
             Self::apply_file(vault.file()?, info);
             drop(vault);
             return Ok(());
@@ -569,11 +568,9 @@ impl Store {
         };
         let key = endpoint(info.addr())?;
         let user = settings.username().unwrap_or("default");
-        if let Some(vault) = &self.vault {
+        if self.vault.is_some() {
             self.unlock()?;
-            let mut vault = vault.lock().map_err(|_| {
-                io::Error::other("credential store unavailable")
-            })?;
+            let mut vault = self.vault()?;
             if vault.file()?.servers.get(&key).is_some_and(|server| {
                 server.credentials().get(user).is_some_and(|account| {
                     *account == (settings.username(), password)
@@ -582,21 +579,10 @@ impl Store {
                 return Ok(());
             }
             return vault.update(&self.path, |file| {
-                let server = file.servers.entry(key).or_default();
-                if let Some(old_password) = server.password.take() {
-                    let old_user =
-                        server.user.take().unwrap_or_else(|| "default".into());
-                    server.users.insert(old_user, old_password);
-                }
-                if settings.username().is_none() {
-                    server.users.remove("default");
-                    server.password = Some(Zeroizing::new(password.to_owned()));
-                } else {
-                    server.users.insert(
-                        user.to_owned(),
-                        Zeroizing::new(password.to_owned()),
-                    );
-                }
+                file.servers
+                    .entry(key)
+                    .or_default()
+                    .set(settings.username(), password);
                 Ok(())
             });
         }
@@ -660,16 +646,21 @@ impl Store {
         user: &str,
     ) -> io::Result<()> {
         let key = endpoint(addr)?;
-        if let Some(vault) = &self.vault {
+        if self.vault.is_some() {
             self.unlock()?;
-            return vault.lock().map_err(|_| io::Error::other("credential store unavailable"))?
-                .update(&self.path, |file| {
-                    let server = file.servers.get_mut(&key)
-                        .filter(|server| server.credentials().contains_key(user))
-                        .ok_or_else(|| io::Error::other("no saved credentials for that user at this endpoint"))?;
-                    server.default_user = Some(user.to_owned());
-                    Ok(())
-                });
+            return self.vault()?.update(&self.path, |file| {
+                let server = file
+                    .servers
+                    .get_mut(&key)
+                    .filter(|server| server.credentials().contains_key(user))
+                    .ok_or_else(|| {
+                        io::Error::other(
+                            "no saved credentials for that user at this endpoint",
+                        )
+                    })?;
+                server.default_user = Some(user.to_owned());
+                Ok(())
+            });
         }
         self.update(|file, document| {
             if !file
@@ -976,6 +967,49 @@ mod tests {
             store.endpoints().unwrap(),
             Vec::<crate::navigation::Endpoint>::new()
         );
+    }
+
+    #[test]
+    fn encrypted_save_preserves_password_only_when_adding_named_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::encrypted(
+            dir.path().join("private/auth.enc"),
+            SaveAuth::Always,
+        );
+        passphrase(&store);
+        let default_only = info("localhost", Some("default-secret"));
+        store.save(&default_only).unwrap();
+        let alice = info("localhost", Some("alice-secret")).set_redis_settings(
+            redis::RedisConnectionInfo::default()
+                .set_username("alice")
+                .set_password("alice-secret"),
+        );
+        store.save(&alice).unwrap();
+        store
+            .set_default_user(default_only.addr(), "default")
+            .unwrap();
+        let mut restored = info("localhost", None);
+        store.apply(&mut restored).unwrap();
+        assert_eq!(restored.redis_settings().username(), None);
+        assert_eq!(
+            restored.redis_settings().password(),
+            Some("default-secret")
+        );
+        let before = std::fs::read(&store.path).unwrap();
+        store.save(&default_only).unwrap();
+        assert_eq!(before, std::fs::read(&store.path).unwrap());
+
+        let explicit_default = info("localhost", Some("acl-default"))
+            .set_redis_settings(
+                redis::RedisConnectionInfo::default()
+                    .set_username("default")
+                    .set_password("acl-default"),
+            );
+        store.save(&explicit_default).unwrap();
+        let mut restored = info("localhost", None);
+        store.apply(&mut restored).unwrap();
+        assert_eq!(restored.redis_settings().username(), Some("default"));
+        assert_eq!(restored.redis_settings().password(), Some("acl-default"));
     }
 
     #[test]

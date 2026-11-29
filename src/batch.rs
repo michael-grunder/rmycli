@@ -119,6 +119,12 @@ impl Options {
     }
 }
 
+fn drain_notices(session: &mut Session) {
+    for notice in session.notices.drain(..) {
+        eprintln!("{notice}");
+    }
+}
+
 async fn run_once(
     session: &mut Session,
     args: &[Vec<u8>],
@@ -151,9 +157,7 @@ async fn run_once(
             }
         })
         .await?;
-    for notice in session.notices.drain(..) {
-        eprintln!("{notice}");
-    }
+    drain_notices(session);
     if let Some(error) = output_error {
         return Err(error.into());
     }
@@ -177,7 +181,7 @@ pub async fn execute(
         if remaining > 0 {
             remaining -= 1;
         }
-        if remaining != 0 {
+        if remaining != 0 && !options.batch.interval.is_zero() {
             tokio::time::sleep(options.batch.interval).await;
         }
     }
@@ -197,22 +201,20 @@ pub async fn scan(
             .as_deref()
             .map_or_else(|| b"*".to_vec(), |s| s.as_encoded_bytes().to_vec())
     };
+    let mut args = vec![
+        b"SCAN".to_vec(),
+        b"0".to_vec(),
+        b"MATCH".to_vec(),
+        pattern,
+        b"COUNT".to_vec(),
+        batch.count.unwrap_or(10).to_string().into_bytes(),
+    ];
     let mut cursor = 0_u64;
     loop {
         // Stream each batch without retaining an unbounded keyspace in memory.
-        let reply = session
-            .execute_with_push(
-                &[
-                    b"SCAN".to_vec(),
-                    cursor.to_string().into_bytes(),
-                    b"MATCH".to_vec(),
-                    pattern.clone(),
-                    b"COUNT".to_vec(),
-                    batch.count.unwrap_or(10).to_string().into_bytes(),
-                ],
-                |_| {},
-            )
-            .await?;
+        args[1] = cursor.to_string().into_bytes();
+        let reply = session.execute_with_push(&args, |_| {}).await?;
+        drain_notices(session);
         let (next, keys): (u64, Vec<Vec<u8>>) = redis::from_redis_value(reply)?;
         for key in keys {
             options.output.print(&redis::Value::BulkString(key))?;
@@ -221,7 +223,9 @@ pub async fn scan(
         if cursor == 0 {
             return Ok(());
         }
-        tokio::time::sleep(batch.interval).await;
+        if !batch.interval.is_zero() {
+            tokio::time::sleep(batch.interval).await;
+        }
     }
 }
 

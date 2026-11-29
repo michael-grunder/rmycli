@@ -1,4 +1,5 @@
 //! Named prompt interpolation; styles stay separate from printable text.
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use crossterm::style::Color;
@@ -14,9 +15,21 @@ pub struct Prompt {
     parts: Vec<Part>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    User,
+    Address,
+    Host,
+    Port,
+    Db,
+    Database,
+    Transport,
+    Ctrl,
+}
+
 enum Part {
     Text(String),
-    Field(String),
+    Field(Field),
     Color(Color),
 }
 
@@ -64,8 +77,14 @@ impl TryFrom<String> for Prompt {
                     }
                 }
                 parts.push(match name.as_str() {
-                    "user" | "address" | "host" | "port" | "db"
-                    | "database" | "transport" | "ctrl" => Part::Field(name),
+                    "user" => Part::Field(Field::User),
+                    "address" => Part::Field(Field::Address),
+                    "host" => Part::Field(Field::Host),
+                    "port" => Part::Field(Field::Port),
+                    "db" => Part::Field(Field::Db),
+                    "database" => Part::Field(Field::Database),
+                    "transport" => Part::Field(Field::Transport),
+                    "ctrl" => Part::Field(Field::Ctrl),
                     "reset" => Part::Color(Color::Reset),
                     _ => {
                         let color = name
@@ -109,22 +128,22 @@ impl Prompt {
         let mut rendered = Rendered::default();
         let mut color = Color::Reset;
         for part in &self.parts {
-            let text = match part {
+            let start = rendered.text.len();
+            match part {
                 Part::Color(next) => {
                     color = *next;
                     continue;
                 }
-                Part::Text(text) => text.clone(),
-                Part::Field(name) => field(name, info, indicator),
-            };
-            let start = rendered.text.len();
-            // Connection values are data, never template syntax or terminal codes.
-            rendered
-                .text
-                .push_str(&crate::input::escape_controls(&text));
+                // Static template text was already checked for control chars.
+                Part::Text(text) => rendered.text.push_str(text),
+                // Connection values are data, never template syntax or ANSI.
+                Part::Field(field) => {
+                    append_field(&mut rendered.text, *field, info, indicator);
+                }
+            }
             let end = rendered.text.len();
-            let italic = italic_indicator
-                && matches!(part, Part::Field(name) if name == "ctrl");
+            let italic =
+                italic_indicator && matches!(part, Part::Field(Field::Ctrl));
             if start != end {
                 if let Some((range, previous, previous_italic)) =
                     rendered.styles.last_mut()
@@ -141,32 +160,56 @@ impl Prompt {
     }
 }
 
-fn field(name: &str, info: &ConnectionInfo, indicator: &str) -> String {
+fn append_field(
+    out: &mut String,
+    field: Field,
+    info: &ConnectionInfo,
+    indicator: &str,
+) {
     let settings = info.redis_settings();
-    match name {
-        "user" => settings.username().unwrap_or("default").to_owned(),
-        "address" => info.addr().to_string(),
-        "host" => match info.addr() {
+    match field {
+        Field::User => crate::input::append_escaped_controls(
+            out,
+            settings.username().unwrap_or("default"),
+        ),
+        Field::Address => {
+            crate::input::append_escaped_controls(
+                out,
+                &info.addr().to_string(),
+            );
+        }
+        Field::Host => match info.addr() {
             ConnectionAddr::Tcp(host, _)
-            | ConnectionAddr::TcpTls { host, .. } => host.clone(),
-            _ => info.addr().to_string(),
+            | ConnectionAddr::TcpTls { host, .. } => {
+                crate::input::append_escaped_controls(out, host);
+            }
+            _ => crate::input::append_escaped_controls(
+                out,
+                &info.addr().to_string(),
+            ),
         },
-        "port" => match info.addr() {
-            ConnectionAddr::Tcp(_, port)
-            | ConnectionAddr::TcpTls { port, .. } => port.to_string(),
-            _ => String::new(),
-        },
-        "db" => settings.db().to_string(),
-        "database" if settings.db() != 0 => format!("[{}]", settings.db()),
-        "transport" => match info.addr() {
+        Field::Port => {
+            if let ConnectionAddr::Tcp(_, port)
+            | ConnectionAddr::TcpTls { port, .. } = info.addr()
+            {
+                let _ = write!(out, "{port}");
+            }
+        }
+        Field::Db => {
+            let _ = write!(out, "{}", settings.db());
+        }
+        Field::Database => {
+            if settings.db() != 0 {
+                let _ = write!(out, "[{}]", settings.db());
+            }
+        }
+        Field::Transport => out.push_str(match info.addr() {
             ConnectionAddr::Tcp(..) => "redis",
             ConnectionAddr::TcpTls { .. } => "rediss",
             ConnectionAddr::Unix(_) => "unix",
             _ => "unknown",
-        }
-        .into(),
-        "ctrl" => indicator.to_owned(),
-        _ => String::new(),
+        }),
+        Field::Ctrl => crate::input::append_escaped_controls(out, indicator),
     }
 }
 

@@ -151,33 +151,54 @@ pub fn persistable(line: &str) -> bool {
             })))
 }
 
+struct Term {
+    exact: bool,
+    case_sensitive: bool,
+    text: String,
+}
+
+impl Term {
+    fn parse(mut text: String) -> Self {
+        let exact = text.starts_with('\'');
+        if exact {
+            text.remove(0);
+        }
+        let case_sensitive = text.chars().any(char::is_uppercase);
+        Self {
+            exact,
+            case_sensitive,
+            text,
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        if self.exact {
+            text.contains(&self.text)
+        } else {
+            let mut chars = text.chars();
+            self.text.chars().all(|c| chars.any(|next| next == c))
+        }
+    }
+}
+
 /// Search recent commands using fuzzy terms or apostrophe-prefixed substrings.
 // shortcut: fuzzy/exact terms only; extend when more fzf operators are needed.
 pub fn search(history: &VecDeque<String>, query: &str) -> Vec<String> {
-    let terms = terms(query);
+    let terms: Vec<_> = terms(query).into_iter().map(Term::parse).collect();
     let mut seen = HashSet::new();
     history
         .iter()
         .rev()
         .filter(|line| seen.insert(line.as_str()))
         .filter(|line| {
+            let mut folded = None;
             terms.iter().all(|term| {
-                let (exact, term) = term
-                    .strip_prefix('\'')
-                    .map_or((false, term.as_str()), |term| (true, term));
-                let folded;
-                let text = if term.chars().any(char::is_uppercase) {
+                let text = if term.case_sensitive {
                     line.as_str()
                 } else {
-                    folded = line.to_lowercase();
-                    &folded
+                    folded.get_or_insert_with(|| line.to_lowercase()).as_str()
                 };
-                if exact {
-                    text.contains(term)
-                } else {
-                    let mut chars = text.chars();
-                    term.chars().all(|c| chars.any(|next| next == c))
-                }
+                term.matches(text)
             })
         })
         .cloned()

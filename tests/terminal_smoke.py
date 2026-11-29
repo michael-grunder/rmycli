@@ -86,7 +86,8 @@ class Terminal:
         config = [] if "--config" in options else ["--no-config"]
         self.process = subprocess.Popen(
             [str(BINARY), *connection, *config, *options], stdin=slave, stdout=slave,
-            stderr=slave, env={**{k: v for k, v in os.environ.items()
+            stderr=slave, start_new_session=True,
+            env={**{k: v for k, v in os.environ.items()
                                  if k not in ("NO_COLOR", "REDIS_URL", "REDISCLI_AUTH")},
                  "TERM": "xterm-256color",
                  **({"XDG_CONFIG_HOME": str(Path(socket).parent)} if socket else {}),

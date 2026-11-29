@@ -40,7 +40,7 @@ pub fn replace(
             }
         })?;
     let _lock = Lock(lock_path);
-    let Some(bytes) = contents(&path)? else {
+    let Some(bytes) = contents(&path)?.map(zeroize::Zeroizing::new) else {
         return Ok(());
     };
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;

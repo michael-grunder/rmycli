@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use redis::{Connection, Value as Reply};
 use serde_json::{Value, json};
@@ -82,16 +83,21 @@ fn normalize(value: &Value) -> Value {
 
 impl Catalog {
     pub fn bundled() -> Self {
-        let docs: Value =
-            serde_json::from_str(include_str!("../data/commands.json"))
-                .expect("bundled Redis documentation is valid JSON");
-        let mut result = Self::default();
-        if let Some(docs) = docs.as_object() {
-            for (name, doc) in docs {
-                result.add_doc(name, doc.clone(), false);
-            }
-        }
-        result
+        static BUNDLED: OnceLock<Catalog> = OnceLock::new();
+        BUNDLED
+            .get_or_init(|| {
+                let docs: Value =
+                    serde_json::from_str(include_str!("../data/commands.json"))
+                        .expect("bundled Redis documentation is valid JSON");
+                let mut result = Self::default();
+                if let Some(docs) = docs.as_object() {
+                    for (name, doc) in docs {
+                        result.add_doc(name, doc.clone(), false);
+                    }
+                }
+                result
+            })
+            .clone()
     }
 
     fn add_doc(&mut self, name: &str, doc: Value, live: bool) {
@@ -203,22 +209,24 @@ impl Catalog {
 
     pub fn literals(&self, ctx: &Context) -> Vec<Vec<u8>> {
         let prefix = String::from_utf8_lossy(&ctx.prefix).to_ascii_uppercase();
-        let before = ctx.args[..ctx.index]
+        let before: Vec<_> = ctx.args[..ctx.index]
             .iter()
             .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
-            .collect::<Vec<_>>()
-            .join(" ");
+            .collect();
         let mut results: Vec<_> = self
             .commands
             .keys()
             .filter_map(|name| {
-                let words: Vec<_> = name.split(' ').collect();
-                if words.len() <= ctx.index {
-                    return None;
+                let mut words = name.split(' ');
+                for expected in &before {
+                    if words.next()? != expected {
+                        return None;
+                    }
                 }
-                (words[..ctx.index].join(" ") == before
-                    && words[ctx.index].starts_with(&prefix))
-                .then(|| words[ctx.index].as_bytes().to_vec())
+                let candidate = words.next()?;
+                candidate
+                    .starts_with(&prefix)
+                    .then(|| candidate.as_bytes().to_vec())
             })
             .collect();
         if let Some((command, words)) = self.resolve(&ctx.args[..ctx.index]) {
@@ -300,29 +308,38 @@ impl Catalog {
         help
     }
 
-    pub fn inline_hint(&self, line: &str, cursor: usize) -> String {
+    pub fn inline_hint_with_command(
+        &self,
+        line: &str,
+        cursor: usize,
+    ) -> Option<(&Command, String)> {
         if cursor != line.len() {
-            return String::new();
+            return None;
         }
         let parsed = crate::input::parse(line);
         if parsed.error.is_some() {
-            return String::new();
+            return None;
         }
         let args: Vec<_> =
             parsed.words.into_iter().map(|word| word.bytes).collect();
-        let Some((command, words)) = self.resolve(&args) else {
-            return String::new();
-        };
+        let (command, words) = self.resolve(&args)?;
         let remaining = command.grammar.remaining(&args[words..]);
         if remaining.is_empty() {
-            return remaining;
+            return Some((command, remaining));
         }
         let separator = if line.ends_with(char::is_whitespace) {
             ""
         } else {
             " "
         };
-        format!("{separator}{remaining}")
+        Some((command, format!("{separator}{remaining}")))
+    }
+
+    #[cfg(test)]
+    pub fn inline_hint(&self, line: &str, cursor: usize) -> String {
+        self.inline_hint_with_command(line, cursor)
+            .map(|(_, hint)| hint)
+            .unwrap_or_default()
     }
 }
 
@@ -558,6 +575,16 @@ mod tests {
         assert!(hint.starts_with("seconds"), "{hint}");
         let hint = catalog.inline_hint("XGROUP CREATE ", 14);
         assert!(hint.starts_with("key group"), "{hint}");
+        let (command, hint) = catalog
+            .inline_hint_with_command("XGROUP CREATE ", 14)
+            .unwrap();
+        assert_eq!(command.name, "XGROUP CREATE");
+        assert!(hint.starts_with("key group"), "{hint}");
+        // A quoted first argument with an embedded space is not two command words.
+        assert_eq!(
+            catalog.literals(&context("\"XGROUP CREATE\" ", 16)),
+            Vec::<Vec<u8>>::new()
+        );
     }
 
     #[test]

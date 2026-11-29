@@ -256,6 +256,10 @@ impl Connection {
         }
     }
 
+    pub const fn is_open(&self) -> bool {
+        self.writer.is_some()
+    }
+
     pub fn close(&mut self) {
         self.writer = None;
         self.reader.abort();
@@ -282,11 +286,11 @@ pub fn tls_config(
         if roots.is_empty() {
             return Err("CA file contains no certificates".into());
         }
-    } else {
+    } else if !insecure {
         // One unreadable or unsupported system entry must not disable TLS.
         let native = rustls_native_certs::load_native_certs();
         roots.add_parsable_certificates(native.certs);
-        if roots.is_empty() && !insecure {
+        if roots.is_empty() {
             return Err(native.errors.first().map_or_else(
                 || "no usable system CA certificates".into(),
                 |error| error.to_string().into(),

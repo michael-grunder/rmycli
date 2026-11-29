@@ -41,15 +41,32 @@ pub struct Grammar {
     pub syntax: String,
 }
 
+fn flag_matches(candidate: &str, name: &str) -> bool {
+    candidate.len() == name.len()
+        && candidate.bytes().zip(name.bytes()).all(|(a, b)| {
+            a == b || (matches!(a, b'-' | b'_') && matches!(b, b'-' | b'_'))
+        })
+}
+
 /// Bundled docs use booleans; servers list flags, spelling hyphens as `_`.
 pub fn flag(arg: &Value, name: &str) -> bool {
-    let underscored = name.replace('-', "_");
-    arg[name].as_bool().unwrap_or(false)
-        || arg[&underscored].as_bool().unwrap_or(false)
-        || arg["flags"].as_array().is_some_and(|flags| {
-            flags.iter().any(|f| {
-                f.as_str().is_some_and(|f| f == name || f == underscored)
-            })
+    if arg.get(name).and_then(Value::as_bool).unwrap_or(false) {
+        return true;
+    }
+    if name.contains(['-', '_'])
+        && let Some(map) = arg.as_object()
+        && map.iter().any(|(key, value)| {
+            value.as_bool() == Some(true) && flag_matches(key, name)
+        })
+    {
+        return true;
+    }
+    arg.get("flags")
+        .and_then(Value::as_array)
+        .is_some_and(|flags| {
+            flags
+                .iter()
+                .any(|f| f.as_str().is_some_and(|f| flag_matches(f, name)))
         })
 }
 
@@ -61,23 +78,39 @@ fn children(arg: &Value) -> &[Value] {
     arg["arguments"].as_array().map_or(&[], Vec::as_slice)
 }
 
-fn render(arg: &Value) -> String {
+fn render_body(arg: &Value) -> String {
     let kind = string(arg, "type");
-    let token = string(arg, "token");
-    let body = if matches!(kind, "oneof" | "block") {
+    if matches!(kind, "oneof" | "block") {
         children(arg)
             .iter()
             .map(render)
             .collect::<Vec<_>>()
             .join(if kind == "oneof" { "|" } else { " " })
     } else if kind == "pure-token" {
-        token.to_owned()
+        string(arg, "token").to_owned()
     } else {
         arg["display_text"]
             .as_str()
             .unwrap_or_else(|| string(arg, "name"))
             .to_owned()
-    };
+    }
+}
+
+fn render_item(arg: &Value, include_token: bool) -> String {
+    let kind = string(arg, "type");
+    let token = string(arg, "token");
+    let body = render_body(arg);
+    if !include_token || token.is_empty() || kind == "pure-token" {
+        body
+    } else {
+        format!("{token} {body}")
+    }
+}
+
+fn render(arg: &Value) -> String {
+    let kind = string(arg, "type");
+    let token = string(arg, "token");
+    let body = render_body(arg);
     let mut text = if token.is_empty() || kind == "pure-token" {
         body.clone()
     } else {
@@ -98,11 +131,12 @@ fn render(arg: &Value) -> String {
 }
 
 fn join_hint(head: &str, tail: &str) -> String {
-    [head, tail]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    match (head.is_empty(), tail.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => head.to_owned(),
+        (true, false) => tail.to_owned(),
+        (false, false) => format!("{head} {tail}"),
+    }
 }
 
 impl Grammar {
@@ -126,17 +160,12 @@ impl Grammar {
     }
 
     fn sequence(&mut self, args: &[Value], from: usize, to: usize, tail: &str) {
+        let rendered: Vec<_> = args.iter().map(render).collect();
         let mut current = from;
         for (index, arg) in args.iter().enumerate() {
-            let suffix = join_hint(
-                &args[index + 1..]
-                    .iter()
-                    .map(render)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                tail,
-            );
-            self.nodes[current].remaining = join_hint(&render(arg), &suffix);
+            let suffix = join_hint(&rendered[index + 1..].join(" "), tail);
+            self.nodes[current].remaining =
+                join_hint(&rendered[index], &suffix);
             let next = self.node();
             self.argument(arg, current, next, &suffix);
             current = next;
@@ -146,7 +175,10 @@ impl Grammar {
     }
 
     fn argument(&mut self, arg: &Value, from: usize, to: usize, tail: &str) {
-        if flag(arg, "optional") {
+        let optional = flag(arg, "optional");
+        let multiple = flag(arg, "multiple");
+        let multiple_token = multiple && flag(arg, "multiple-token");
+        if optional {
             self.edge(from, to, None);
         }
         let body = self.node();
@@ -178,15 +210,11 @@ impl Grammar {
                 }),
             );
         }
-        let mut once = arg.clone();
-        once["optional"] = Value::Bool(false);
-        once["multiple"] = Value::Bool(false);
-        once["flags"] = Value::Null;
-        if !flag(arg, "multiple-token") && kind != "pure-token" {
-            once["token"] = Value::Null;
-        }
-        let after = if flag(arg, "multiple") {
-            join_hint(&format!("[{} ...]", render(&once)), tail)
+        let after = if multiple {
+            join_hint(
+                &format!("[{} ...]", render_item(arg, multiple_token)),
+                tail,
+            )
         } else {
             tail.into()
         };
@@ -214,30 +242,56 @@ impl Grammar {
             _ => self.edge(body, end, Some(atom)),
         }
         self.edge(end, to, None);
-        if flag(arg, "multiple") {
-            self.edge(
-                end,
-                if flag(arg, "multiple-token") {
-                    from
-                } else {
-                    body
-                },
-                None,
-            );
+        if multiple {
+            self.edge(end, if multiple_token { from } else { body }, None);
         }
     }
 
-    fn closure(&self, states: &BTreeSet<usize>) -> BTreeSet<usize> {
-        let mut result = states.clone();
-        let mut pending: Vec<_> = states.iter().copied().collect();
+    fn closure(&self, states: &[usize]) -> Vec<usize> {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut result = Vec::with_capacity(states.len());
+        let mut pending = Vec::with_capacity(states.len());
+        for &state in states {
+            if !seen[state] {
+                seen[state] = true;
+                result.push(state);
+                pending.push(state);
+            }
+        }
         while let Some(index) = pending.pop() {
             for (atom, next) in &self.nodes[index].edges {
-                if atom.is_none() && result.insert(*next) {
+                if atom.is_none() && !seen[*next] {
+                    seen[*next] = true;
+                    result.push(*next);
                     pending.push(*next);
                 }
             }
         }
         result
+    }
+
+    fn step(
+        &self,
+        states: &[usize],
+        bytes: &[u8],
+        prefer_literal: bool,
+    ) -> Vec<usize> {
+        let mut next = Vec::new();
+        let mut literal = Vec::new();
+        for state in self.closure(states) {
+            for (atom, target) in &self.nodes[state].edges {
+                if let Some(atom) = atom.as_ref().filter(|a| a.accepts(bytes)) {
+                    next.push(*target);
+                    if prefer_literal && atom.token.is_some() {
+                        literal.push(*target);
+                    }
+                }
+            }
+        }
+        let mut chosen = if literal.is_empty() { next } else { literal };
+        chosen.sort_unstable();
+        chosen.dedup();
+        chosen
     }
 
     /// Remaining syntax for display only; never inserted into command input.
@@ -248,29 +302,16 @@ impl Grammar {
         if self.nodes.is_empty() {
             return String::new();
         }
-        let mut states = BTreeSet::from([0]);
+        let mut states = vec![0];
         for bytes in consumed {
-            let mut next = BTreeSet::new();
-            let mut literal = BTreeSet::new();
-            for state in self.closure(&states) {
-                for (atom, target) in &self.nodes[state].edges {
-                    if let Some(atom) =
-                        atom.as_ref().filter(|a| a.accepts(bytes))
-                    {
-                        next.insert(*target);
-                        if atom.token.is_some() {
-                            literal.insert(*target);
-                        }
-                    }
-                }
+            states = self.step(&states, bytes, true);
+            if states.is_empty() {
+                return String::new();
             }
-            states = if literal.is_empty() { next } else { literal };
         }
         states
-            .iter()
-            .map(|&state| &self.nodes[state].remaining)
-            .next()
-            .cloned()
+            .first()
+            .map(|&state| self.nodes[state].remaining.clone())
             .unwrap_or_default()
     }
 
@@ -278,19 +319,14 @@ impl Grammar {
         if self.nodes.is_empty() {
             return Vec::new();
         }
-        let mut states = self.closure(&BTreeSet::from([0]));
+        let mut states = vec![0];
         for bytes in consumed {
-            let mut next = BTreeSet::new();
-            for state in states {
-                for (atom, target) in &self.nodes[state].edges {
-                    if atom.as_ref().is_some_and(|a| a.accepts(bytes)) {
-                        next.insert(*target);
-                    }
-                }
+            states = self.step(&states, bytes, false);
+            if states.is_empty() {
+                return Vec::new();
             }
-            states = self.closure(&next);
         }
-        states
+        self.closure(&states)
             .into_iter()
             .flat_map(|state| {
                 self.nodes[state]

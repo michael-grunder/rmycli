@@ -2,8 +2,6 @@ use std::{collections::HashSet, time::Duration};
 
 use redis::{Client, Connection, ConnectionInfo, RedisResult, Value};
 
-use crate::input::quote;
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub auth_store: Option<crate::auth::Store>,
@@ -172,6 +170,16 @@ impl Session {
         self.subscriptions
             .iter()
             .any(|channels| !channels.is_empty())
+    }
+
+    /// Track unsolicited subscription state changes received while idle,
+    /// returning whether the overall subscribed state changed.
+    pub fn observe_idle(&mut self, reply: &Value) -> bool {
+        let before = self.subscribed();
+        if let Some((index, data)) = subscription_ack(reply) {
+            self.observe_subscription(index, data);
+        }
+        before != self.subscribed()
     }
 
     pub fn assistance_allowed(&self) -> bool {
@@ -545,86 +553,6 @@ fn redirect_address(
             "cannot follow a redirect from this transport",
         ))),
     }
-}
-
-pub fn format_reply(value: &Value) -> Vec<String> {
-    match value {
-        Value::Nil => vec!["(nil)".into()],
-        Value::Okay => vec!["OK".into()],
-        Value::Int(n) => vec![format!("(integer) {n}")],
-        Value::BulkString(bytes) => vec![crate::input::quote_like(bytes, "\"")],
-        Value::SimpleString(s) | Value::VerbatimString { text: s, .. } => {
-            vec![quote(s.as_bytes())]
-        }
-        Value::Array(values) | Value::Push { data: values, .. } => {
-            format_collection(values.iter().map(format_reply), ')', "array")
-        }
-        Value::Set(values) => {
-            format_collection(values.iter().map(format_reply), '~', "set")
-        }
-        Value::Map(entries) => format_collection(
-            entries.iter().map(|(key, value)| {
-                let mut lines = format_reply(key);
-                let last = lines.last_mut().expect("replies have a line");
-                last.push_str(" => ");
-                let mut values = format_reply(value).into_iter();
-                if !starts_numbered_sequence(value) {
-                    last.push_str(&values.next().expect("replies have a line"));
-                }
-                lines.extend(values);
-                lines
-            }),
-            '#',
-            "hash",
-        ),
-        Value::Attribute { data, .. } => format_reply(data),
-        Value::Double(n) => vec![format!("(double) {n}")],
-        Value::Boolean(b) => vec![format!("(boolean) {b}")],
-        Value::BigNumber(n) => vec![format!("(big number) {n}")],
-        Value::ServerError(error) => vec![format!(
-            "(error) {}",
-            crate::input::escape_controls(crate::output::server_error_message(
-                error.code(),
-                error.details()
-            ))
-        )],
-        _ => vec!["(unsupported Redis reply type)".into()],
-    }
-}
-
-fn starts_numbered_sequence(value: &Value) -> bool {
-    match value {
-        Value::Array(values)
-        | Value::Set(values)
-        | Value::Push { data: values, .. } => !values.is_empty(),
-        Value::Attribute { data, .. } => starts_numbered_sequence(data),
-        _ => false,
-    }
-}
-
-fn format_collection(
-    entries: impl ExactSizeIterator<Item = Vec<String>>,
-    marker: char,
-    kind: &str,
-) -> Vec<String> {
-    if entries.len() == 0 {
-        return vec![format!("(empty {kind})")];
-    }
-    let width = entries.len().to_string().len();
-    let indent = " ".repeat(width + 2);
-    entries
-        .enumerate()
-        .flat_map(|(index, lines)| {
-            let indent = &indent;
-            lines.into_iter().enumerate().map(move |(line, text)| {
-                if line == 0 {
-                    format!("{:>width$}{marker} {text}", index + 1)
-                } else {
-                    format!("{indent}{text}")
-                }
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1385,15 +1313,6 @@ mod tests {
     }
 
     #[test]
-    fn wide_indexes_align_nested_lines() {
-        let mut values = vec![Value::Nil; 9];
-        values.push(Value::Array(vec![Value::Int(1), Value::Int(2)]));
-        let lines = format_reply(&Value::Array(values));
-        assert_eq!(lines[9], "10) 1) (integer) 1");
-        assert_eq!(lines[10], "    2) (integer) 2");
-    }
-
-    #[test]
     fn redirect_addresses_preserve_tls_and_support_ipv6_and_empty_hosts() {
         let mut addr = redis::ConnectionAddr::TcpTls {
             host: "old".into(),
@@ -1425,92 +1344,35 @@ mod tests {
         }
     }
 
-    fn bulk(text: &str) -> Value {
-        Value::BulkString(text.as_bytes().to_vec())
-    }
-
-    #[test]
-    fn bulk_replies_are_always_quoted_and_binary_safe() {
-        assert_eq!(format_reply(&bulk("bar")), [r#""bar""#]);
-        assert_eq!(format_reply(&bulk("")), [r#""""#]);
-        assert_eq!(
-            format_reply(&Value::BulkString(
-                b"a\"\\\n\r\t\0\x1b\x7f\xff".to_vec()
-            )),
-            [r#""a\"\\\n\r\t\x00\x1b\x7f\xff""#]
-        );
-        assert_eq!(format_reply(&bulk("é")), [r#""\xc3\xa9""#]);
-        assert_eq!(format_reply(&Value::Okay), ["OK"]);
-        assert_eq!(
-            format_reply(&Value::SimpleString("QUEUED".into())),
-            ["QUEUED"]
-        );
-    }
-
-    #[test]
-    fn maps_number_key_value_pairs() {
-        let map = Value::Map(vec![
-            (bulk("k1"), bulk("v1")),
-            (bulk("k2"), bulk("v2")),
-            (bulk("k3"), bulk("v3")),
-        ]);
-        assert_eq!(
-            format_reply(&map),
-            [
-                r#"1# "k1" => "v1""#,
-                r#"2# "k2" => "v2""#,
-                r#"3# "k3" => "v3""#,
-            ]
-        );
-    }
-
-    #[test]
-    fn empty_collections_and_sets_identify_their_types() {
-        assert_eq!(format_reply(&Value::Map(vec![])), ["(empty hash)"]);
-        assert_eq!(format_reply(&Value::Set(vec![])), ["(empty set)"]);
-        assert_eq!(format_reply(&Value::Array(vec![])), ["(empty array)"]);
-        assert_eq!(
-            format_reply(&Value::Set(vec![bulk("a"), bulk("b")])),
-            [r#"1~ "a""#, r#"2~ "b""#]
-        );
-    }
-
-    #[test]
-    fn nested_maps_and_sequences_preserve_structure() {
-        let map = Value::Map(vec![
-            (bulk("a"), Value::Array(vec![bulk("x"), bulk("y")])),
-            (bulk("b"), Value::Map(vec![(bulk("k"), bulk("v"))])),
-            (Value::Array(vec![Value::Int(1), Value::Int(2)]), Value::Nil),
-            (bulk("empty"), Value::Map(vec![])),
-        ]);
-        assert_eq!(
-            format_reply(&Value::Array(vec![map, bulk("tail")])),
-            [
-                r#"1) 1# "a" => "#,
-                r#"      1) "x""#,
-                r#"      2) "y""#,
-                r#"   2# "b" => 1# "k" => "v""#,
-                "   3# 1) (integer) 1",
-                "      2) (integer) 2 => (nil)",
-                r#"   4# "empty" => (empty hash)"#,
-                r#"2) "tail""#,
-            ]
-        );
-    }
-
-    #[test]
-    fn collection_numbering_aligns_nested_lines_after_nine_entries() {
-        let map = Value::Map(
-            (1..=10)
-                .map(|n| {
-                    (Value::Int(n), Value::Array(vec![bulk("a"), bulk("b")]))
-                })
-                .collect(),
-        );
-        let lines = format_reply(&map);
-        assert_eq!(lines[0], " 1# (integer) 1 => ");
-        assert_eq!(lines[1], r#"    1) "a""#);
-        assert_eq!(lines[27], "10# (integer) 10 => ");
-        assert_eq!(lines[29], r#"    2) "b""#);
+    #[tokio::test]
+    async fn idle_unsubscribe_push_clears_subscription_state() {
+        let (port, server) = server(|args| match args[0].as_str() {
+            "SSUBSCRIBE" => {
+                b">3\r\n+ssubscribe\r\n$3\r\nch1\r\n:1\r\n".to_vec()
+            }
+            _ => b"+OK\r\n".to_vec(),
+        });
+        let mut session = Session::open(config(port)).await.unwrap();
+        session
+            .execute(&[b"SSUBSCRIBE".to_vec(), b"ch1".to_vec()])
+            .await
+            .unwrap();
+        assert!(session.subscribed());
+        let unrelated = Value::Push {
+            kind: redis::PushKind::Invalidate,
+            data: vec![Value::Nil],
+        };
+        assert!(!session.observe_idle(&unrelated));
+        assert!(session.subscribed());
+        let unsubscribe = Value::Push {
+            kind: redis::PushKind::SUnsubscribe,
+            data: vec![Value::BulkString(b"ch1".to_vec()), Value::Int(0)],
+        };
+        assert!(session.observe_idle(&unsubscribe));
+        assert!(!session.subscribed());
+        assert!(session.assistance_allowed());
+        drop(session);
+        tokio::task::yield_now().await;
+        server.join().unwrap();
     }
 }

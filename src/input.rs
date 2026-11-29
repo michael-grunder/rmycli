@@ -1,4 +1,5 @@
 //! Byte-preserving command parsing, shared by execution and completion.
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -103,22 +104,29 @@ pub fn context(line: &str, cursor: usize) -> Context {
     let active = parsed.words.last().filter(|w| w.span.end == cursor);
     let index = parsed.words.len() - usize::from(active.is_some());
     let start = active.map_or(cursor, |w| w.span.start);
-    let words = parse(line).words;
-    let end = words
-        .iter()
-        .find(|w| w.span.start == start)
-        .map_or(cursor, |w| w.span.end);
     let prefix = active.map_or_else(Vec::new, |w| w.bytes.clone());
     let mut args: Vec<_> = parsed.words.into_iter().map(|w| w.bytes).collect();
     if index == args.len() {
         args.push(Vec::new());
     }
-    args.extend(
-        words
-            .into_iter()
-            .filter(|word| word.span.start >= end && word.span.start >= cursor)
-            .map(|word| word.bytes),
-    );
+    let end = if cursor == line.len() {
+        cursor
+    } else {
+        let words = parse(line).words;
+        let end = words
+            .iter()
+            .find(|w| w.span.start == start)
+            .map_or(cursor, |w| w.span.end);
+        args.extend(
+            words
+                .into_iter()
+                .filter(|word| {
+                    word.span.start >= end && word.span.start >= cursor
+                })
+                .map(|word| word.bytes),
+        );
+        end
+    };
     Context {
         args,
         index,
@@ -155,20 +163,29 @@ pub fn quote(bytes: &[u8]) -> String {
 }
 
 /// Escape control characters so text can never drive the terminal.
-pub fn escape_controls(text: &str) -> String {
+pub fn escape_controls(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
     let mut escaped = String::with_capacity(text.len());
+    append_escaped_controls(&mut escaped, text);
+    Cow::Owned(escaped)
+}
+
+/// Append `text` to `out`, escaping control characters without an intermediate
+/// allocation.
+pub fn append_escaped_controls(out: &mut String, text: &str) {
     for c in text.chars() {
         if c.is_control() {
-            escaped.extend(c.escape_default());
+            out.extend(c.escape_default());
         } else {
-            escaped.push(c);
+            out.push(c);
         }
     }
-    escaped
 }
 
 pub fn glob_prefix(prefix: &[u8]) -> Vec<u8> {
-    let mut pattern = Vec::new();
+    let mut pattern = Vec::with_capacity(prefix.len() + 1);
     for &b in prefix {
         if matches!(b, b'*' | b'?' | b'[' | b']' | b'\\') {
             pattern.push(b'\\');
@@ -180,16 +197,25 @@ pub fn glob_prefix(prefix: &[u8]) -> Vec<u8> {
 }
 
 pub fn quote_like(bytes: &[u8], original: &str) -> String {
-    let quoted = quote(bytes);
-    match original.as_bytes().first() {
-        Some(b'"') if !quoted.starts_with('"') => format!("\"{quoted}\""),
-        Some(b'\'') if bytes.iter().all(|b| (32..=126).contains(b)) => {
-            let escaped = String::from_utf8_lossy(bytes)
-                .replace('\\', "\\\\")
-                .replace('\'', "\\'");
-            format!("'{escaped}'")
+    if original.as_bytes().first() == Some(&b'\'')
+        && bytes.iter().all(|b| (32..=126).contains(b))
+    {
+        let mut result = String::with_capacity(bytes.len() + 2);
+        result.push('\'');
+        for &byte in bytes {
+            if matches!(byte, b'\\' | b'\'') {
+                result.push('\\');
+            }
+            result.push(char::from(byte));
         }
-        _ => quoted,
+        result.push('\'');
+        return result;
+    }
+    let quoted = quote(bytes);
+    if original.as_bytes().first() == Some(&b'"') && !quoted.starts_with('"') {
+        format!("\"{quoted}\"")
+    } else {
+        quoted
     }
 }
 

@@ -74,9 +74,11 @@ fn total(
 ) -> Option<(u64, bool)> {
     let upper = counts.len() > 1;
     let count = match combine {
-        Combine::Sum => counts.iter().map(|&c| c.max(0)).sum(),
-        Combine::Min => counts.iter().copied().min()?,
-        Combine::First => *counts.first()?,
+        Combine::Sum => counts.iter().fold(0_u64, |acc, &c| {
+            acc.saturating_add(u64::try_from(c).unwrap_or(0))
+        }),
+        Combine::Min => u64::try_from(counts.iter().copied().min()?).ok()?,
+        Combine::First => u64::try_from(*counts.first()?).ok()?,
         Combine::Range => {
             let [_, _, start, stop] = args else {
                 return None;
@@ -86,7 +88,7 @@ fn total(
             return Some((range_count(*counts.first()?, start, stop), false));
         }
     };
-    Some((u64::try_from(count).ok()?, upper))
+    Some((count, upper))
 }
 
 pub struct SizeHint {
@@ -138,13 +140,20 @@ pub fn keys_hint(
     let mut cursor = 0_u64;
     let mut total = 0_u64;
     while !cancelled() {
-        let (next, keys): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN")
+        let (next, batch): (u64, redis::Value) = redis::cmd("SCAN")
             .arg(cursor)
             .arg("MATCH")
             .arg(pattern)
             .arg("COUNT")
             .arg(count)
             .query(connection)?;
+        let redis::Value::Array(keys) = batch else {
+            return Err((
+                redis::ErrorKind::UnexpectedReturnType,
+                "expected SCAN key array",
+            )
+                .into());
+        };
         total = total.saturating_add(keys.len() as u64);
         drop(keys);
         cursor = next;
@@ -187,6 +196,9 @@ pub fn size_hint(
     let Some((probe, unit, combine)) = probe(command) else {
         return Ok(None);
     };
+    if keys.is_empty() {
+        return Ok(None);
+    }
     let mut pipe = redis::pipe();
     for key in keys {
         pipe.cmd(probe).arg(key);
@@ -476,6 +488,10 @@ mod tests {
         assert_eq!(total(Combine::Sum, &[5, 3, 0], &none), Some((8, true)));
         assert_eq!(total(Combine::Min, &[5, 3], &none), Some((3, true)));
         assert_eq!(total(Combine::First, &[5, 9], &none), Some((5, true)));
+        assert_eq!(
+            total(Combine::Sum, &[i64::MAX, i64::MAX], &none),
+            Some((u64::try_from(i64::MAX).unwrap() * 2, true))
+        );
         assert_eq!(total(Combine::Sum, &[], &none), Some((0, false)));
         let range = args("LRANGE k 1 -1");
         assert_eq!(total(Combine::Range, &[10], &range), Some((9, false)));

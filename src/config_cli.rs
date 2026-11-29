@@ -80,11 +80,10 @@ pub fn run(
     } else {
         Settings::find(path)?
     };
-    let mut document = read_document(
+    let (mut document, settings) = read_document(
         source_path.as_deref(),
         matches!(options.action, Action::Set { .. }),
     )?;
-    let settings = Settings::parse(&document.to_string())?;
     let colors = match options.color {
         ColorMode::Always => true,
         ColorMode::Never => false,
@@ -130,8 +129,8 @@ fn storage_hint(key: &SettingKey, settings: &Settings) {
 /// Disabling removes the explicit setting. Returns whether the file changed.
 pub fn set_encrypt_auth(path: Option<&Path>, enabled: bool) -> Result<bool> {
     let source_path = Settings::find(path)?;
-    let mut document = read_document(source_path.as_deref(), true)?;
-    if !toggle_encrypt_auth(&mut document, enabled)? {
+    let (mut document, settings) = read_document(source_path.as_deref(), true)?;
+    if !toggle_encrypt_auth(&mut document, &settings, enabled)? {
         return Ok(false);
     }
     save(&write_path(path)?, &document)?;
@@ -140,9 +139,10 @@ pub fn set_encrypt_auth(path: Option<&Path>, enabled: bool) -> Result<bool> {
 
 fn toggle_encrypt_auth(
     document: &mut DocumentMut,
+    settings: &Settings,
     enabled: bool,
 ) -> Result<bool> {
-    if Settings::parse(&document.to_string())?.encrypt_auth == enabled {
+    if settings.encrypt_auth == enabled {
         return Ok(false);
     }
     let key = SettingKey::parse("encrypt-auth")?;
@@ -153,9 +153,9 @@ fn toggle_encrypt_auth(
 fn read_document(
     path: Option<&Path>,
     allow_missing: bool,
-) -> Result<DocumentMut> {
+) -> Result<(DocumentMut, Settings)> {
     let Some(path) = path else {
-        return Ok(DocumentMut::new());
+        return Ok((DocumentMut::new(), Settings::default()));
     };
     let source = match std::fs::read_to_string(path) {
         Ok(source) => source,
@@ -172,12 +172,13 @@ fn read_document(
             .into());
         }
     };
-    Settings::parse(&source).map_err(|error| {
+    let settings = Settings::parse(&source).map_err(|error| {
         format!("invalid config {}: {error}", path.display())
     })?;
-    source
+    let document = source
         .parse::<DocumentMut>()
-        .map_err(|error| error.message().into())
+        .map_err(|error| error.message().to_owned())?;
+    Ok((document, settings))
 }
 
 fn write_path(explicit: Option<&Path>) -> Result<PathBuf> {
@@ -368,93 +369,82 @@ impl SettingKey {
     }
 
     fn default_value(&self, settings: &Settings) -> Result<String> {
-        if self.parts.first().is_some_and(|part| part == "navigation") {
-            let navigation = &settings.navigation;
-            return Ok(match self.parts[1].as_str() {
-                "shortcut" => navigation.shortcut.to_string(),
-                "discover-cluster" => navigation.discover_cluster.to_string(),
-                "prefer-cluster" => navigation.prefer_cluster.to_string(),
-                "reuse-cluster-auth" => {
-                    navigation.reuse_cluster_auth.to_string()
-                }
-                "migrate-timeout-ms" => {
-                    navigation.migrate_timeout_ms.to_string()
-                }
-                _ => unreachable!(),
-            });
-        }
-        if self.parts.first().is_some_and(|part| part == "safe-reads") {
-            return Ok(match self.parts[1].as_str() {
-                "threshold" => settings.safe_reads.threshold.to_string(),
-                "batch-size" => settings.safe_reads.batch_size.to_string(),
-                _ => unreachable!(),
-            });
-        }
-        if self.parts == ["alternate-prefix"] {
-            return Ok(format!("ctrl+{}", settings.alternate_prefix));
-        }
-        if self.parts == ["prompt"] {
-            return Ok(settings.prompt.source().to_owned());
-        }
-        if self.parts == ["resp"] {
-            return Ok(settings.resp.to_string());
-        }
-        if self.parts == ["auto-cluster"] {
-            return Ok(settings.auto_cluster.to_string());
-        }
-        if self.parts == ["encrypt-auth"] {
-            return Ok(settings.encrypt_auth.to_string());
-        }
-        if self.parts == ["history-per-server"] {
-            return Ok(settings.history_per_server.to_string());
-        }
-        if self.parts == ["size-hints"] {
-            return Ok(settings.size_hints.to_string());
-        }
-        if self.parts == ["size-hint-threshold"] {
-            return Ok(settings.size_hint_threshold.to_string());
-        }
-        if self.parts == ["tick-ms"] {
-            return Ok(settings.tick_ms.to_string());
-        }
-        if self.parts == ["size-hint-refresh-ms"] {
-            return Ok(settings.size_hint_refresh_ms.to_string());
-        }
-        if self.parts == ["scan-hint-refresh-ms"] {
-            return Ok(settings.scan_hint_refresh_ms.to_string());
-        }
-        if self.parts == ["keys-hints", "enabled"] {
-            return Ok(settings.keys_hints.enabled.to_string());
-        }
-        if self.parts == ["keys-hints", "count"] {
-            return Ok(settings.keys_hints.count.to_string());
-        }
-        if self.parts == ["keys-hints", "tick-ms"] {
-            return Ok(settings
+        let names: Vec<_> = self.parts.iter().map(String::as_str).collect();
+        match names.as_slice() {
+            ["resp"] => Ok(settings.resp.to_string()),
+            ["auto-cluster"] => Ok(settings.auto_cluster.to_string()),
+            ["history-per-server"] => {
+                Ok(settings.history_per_server.to_string())
+            }
+            ["alternate-prefix"] => {
+                Ok(format!("ctrl+{}", settings.alternate_prefix))
+            }
+            ["prompt"] => Ok(settings.prompt.source().to_owned()),
+            ["encrypt-auth"] => Ok(settings.encrypt_auth.to_string()),
+            ["save-auth"] => Ok("false".into()),
+            ["size-hints"] => Ok(settings.size_hints.to_string()),
+            ["size-hint-threshold"] => {
+                Ok(settings.size_hint_threshold.to_string())
+            }
+            ["tick-ms"] => Ok(settings.tick_ms.to_string()),
+            ["size-hint-refresh-ms"] => {
+                Ok(settings.size_hint_refresh_ms.to_string())
+            }
+            ["scan-hint-refresh-ms"] => {
+                Ok(settings.scan_hint_refresh_ms.to_string())
+            }
+            ["safe-reads", "threshold"] => {
+                Ok(settings.safe_reads.threshold.to_string())
+            }
+            ["safe-reads", "batch-size"] => {
+                Ok(settings.safe_reads.batch_size.to_string())
+            }
+            ["keys-hints", "enabled"] => {
+                Ok(settings.keys_hints.enabled.to_string())
+            }
+            ["keys-hints", "count"] => {
+                Ok(settings.keys_hints.count.to_string())
+            }
+            ["keys-hints", "tick-ms"] => Ok(settings
                 .keys_hints
                 .tick_ms
                 .unwrap_or(settings.tick_ms)
-                .to_string());
-        }
-        if matches!(self.kind, Kind::SaveAuth) {
-            return Ok("false".into());
-        }
-        if let Some(color) = self.color(settings) {
-            return Ok(serde_json::to_value(color)?
-                .as_str()
-                .ok_or("color has no string representation")?
-                .to_owned());
-        }
-        if !settings.instances.contains_key(&self.parts[1]) {
-            return Err(format!("unknown instance {:?}", self.parts[1]).into());
-        }
-        match self.parts[2].as_str() {
-            "host" => Ok("127.0.0.1".into()),
-            "port" => Ok("6379".into()),
-            "db" => Ok("0".into()),
-            "tls" => Ok("false".into()),
-            "resp" => Ok(settings.resp.to_string()),
-            _ => Err("setting is not set".into()),
+                .to_string()),
+            ["navigation", "shortcut"] => {
+                Ok(settings.navigation.shortcut.to_string())
+            }
+            ["navigation", "discover-cluster"] => {
+                Ok(settings.navigation.discover_cluster.to_string())
+            }
+            ["navigation", "prefer-cluster"] => {
+                Ok(settings.navigation.prefer_cluster.to_string())
+            }
+            ["navigation", "reuse-cluster-auth"] => {
+                Ok(settings.navigation.reuse_cluster_auth.to_string())
+            }
+            ["navigation", "migrate-timeout-ms"] => {
+                Ok(settings.navigation.migrate_timeout_ms.to_string())
+            }
+            _ if let Some(color) = self.color(settings) => {
+                Ok(serde_json::to_value(color)?
+                    .as_str()
+                    .ok_or("color has no string representation")?
+                    .to_owned())
+            }
+            ["instances", name, field] => {
+                if !settings.instances.contains_key(*name) {
+                    return Err(format!("unknown instance {name:?}").into());
+                }
+                match *field {
+                    "host" => Ok("127.0.0.1".into()),
+                    "port" => Ok("6379".into()),
+                    "db" => Ok("0".into()),
+                    "tls" => Ok("false".into()),
+                    "resp" => Ok(settings.resp.to_string()),
+                    _ => Err("setting is not set".into()),
+                }
+            }
+            _ => unreachable!("all parsed setting keys have defaults"),
         }
     }
 }
@@ -537,11 +527,15 @@ mod tests {
     fn encrypt_auth_toggle_sets_true_and_removes_it_when_disabled() {
         let mut document: DocumentMut =
             "# keep\nsave-auth = 'local' # trailing\n".parse().unwrap();
-        assert!(!toggle_encrypt_auth(&mut document, false).unwrap());
-        assert!(toggle_encrypt_auth(&mut document, true).unwrap());
+        let toggle = |document: &mut DocumentMut, enabled: bool| {
+            let settings = Settings::parse(&document.to_string()).unwrap();
+            toggle_encrypt_auth(document, &settings, enabled).unwrap()
+        };
+        assert!(!toggle(&mut document, false));
+        assert!(toggle(&mut document, true));
         assert!(Settings::parse(&document.to_string()).unwrap().encrypt_auth);
-        assert!(!toggle_encrypt_auth(&mut document, true).unwrap());
-        assert!(toggle_encrypt_auth(&mut document, false).unwrap());
+        assert!(!toggle(&mut document, true));
+        assert!(toggle(&mut document, false));
         let text = document.to_string();
         assert!(!text.contains("encrypt-auth"), "{text}");
         assert!(text.contains("# keep") && text.contains("# trailing"));

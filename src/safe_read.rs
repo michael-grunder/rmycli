@@ -346,34 +346,38 @@ fn project(reply: Value, projection: Projection) -> RedisResult<Vec<Value>> {
     if matches!(projection, Projection::Items) {
         return Ok(items);
     }
-    let pairs = if items.first().is_some_and(|v| matches!(v, Value::Array(_))) {
-        items
+    let project_pair = |first: Value, second: Value| match projection {
+        Projection::Pairs => Value::Array(vec![first, second]),
+        Projection::Fields => first,
+        Projection::Values => second,
+        Projection::Items => unreachable!(),
+    };
+    if items.first().is_some_and(|v| matches!(v, Value::Array(_))) {
+        return items
             .into_iter()
             .map(|value| match value {
-                Value::Array(pair) if pair.len() == 2 => Ok(pair),
+                Value::Array(pair) => {
+                    let Ok([first, second]): Result<[Value; 2], _> =
+                        pair.try_into()
+                    else {
+                        return Err(invalid_reply());
+                    };
+                    Ok(project_pair(first, second))
+                }
                 _ => Err(invalid_reply()),
             })
-            .collect::<RedisResult<Vec<_>>>()?
-    } else {
-        if items.len() % 2 != 0 {
-            return Err(invalid_reply());
-        }
-        let mut items = items.into_iter();
-        let mut pairs = Vec::new();
-        while let Some(first) = items.next() {
-            pairs.push(vec![first, items.next().ok_or_else(invalid_reply)?]);
-        }
-        pairs
-    };
-    Ok(pairs
-        .into_iter()
-        .map(|mut pair| match projection {
-            Projection::Pairs => Value::Array(pair),
-            Projection::Fields => pair.remove(0),
-            Projection::Values => pair.remove(1),
-            Projection::Items => unreachable!(),
-        })
-        .collect())
+            .collect();
+    }
+    if items.len() % 2 != 0 {
+        return Err(invalid_reply());
+    }
+    let mut result = Vec::with_capacity(items.len() / 2);
+    let mut items = items.into_iter();
+    while let Some(first) = items.next() {
+        let second = items.next().ok_or_else(invalid_reply)?;
+        result.push(project_pair(first, second));
+    }
+    Ok(result)
 }
 
 /// The worker calls this on its execution connection, never on the terminal

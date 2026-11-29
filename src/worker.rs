@@ -485,10 +485,12 @@ async fn announce(
 }
 
 fn received_message(
-    session: &Session,
+    session: &mut Session,
     events: &SyncSender<Event>,
     reply: &Value,
+    id: Option<i64>,
 ) -> bool {
+    let subscription_changed = session.observe_idle(reply);
     let push = matches!(reply, Value::Push { .. });
     if !push || crate::session::is_pubsub(reply) || session.config.show_pushes {
         let lines = if session.streaming
@@ -503,7 +505,12 @@ fn received_message(
         } else {
             Event::Output(lines)
         };
-        return events.send(event).is_ok();
+        if events.send(event).is_err() {
+            return false;
+        }
+    }
+    if subscription_changed {
+        return events.send(executed(session, Vec::new(), id, true)).is_ok();
     }
     true
 }
@@ -536,10 +543,11 @@ fn publish_result(
     id: Option<i64>,
     events: &SyncSender<Event>,
 ) -> Option<bool> {
-    let connected = result
-        .as_ref()
-        .err()
-        .is_none_or(|error| !error.is_io_error());
+    let connected = session.connection.is_open()
+        && result
+            .as_ref()
+            .err()
+            .is_none_or(|error| !error.is_io_error());
     let mut lines = result.unwrap_or_else(|error| {
         vec![format!("(error) {}", crate::output::error_message(&error))]
     });
@@ -553,6 +561,7 @@ async fn next_execution(
     requests: &mut tokio::sync::mpsc::UnboundedReceiver<Execution>,
     events: &SyncSender<Event>,
     cancel: &tokio::sync::Notify,
+    id: Option<i64>,
     listening: bool,
 ) -> Option<Execution> {
     loop {
@@ -563,7 +572,9 @@ async fn next_execution(
             reply = session.connection.recv_response(), if listening => {
                 match reply {
                     Ok(reply) => {
-                        if !received_message(session, events, &reply) { return None; }
+                        if !received_message(session, events, &reply, id) {
+                            return None;
+                        }
                     }
                     Err(_) => return Some(Execution::Reconnect),
                 }
@@ -594,6 +605,7 @@ async fn execution_loop(
             &mut requests,
             events,
             cancel,
+            id,
             listening,
         )
         .await
@@ -678,37 +690,42 @@ async fn switch_connection(
     navigation: &crate::navigation::Navigation,
     cancel: &tokio::sync::Notify,
 ) -> Result<(), String> {
-    if session.assistance_allowed() {
-        let peers = if navigation.needs_peers(args) {
-            crate::navigation::discover(&session.config)
-        } else {
-            Vec::new()
-        };
-        let config = if args == ["-"] || args == ["--all", "-"] {
-            previous
-                .clone()
-                .ok_or_else(|| "No previous connection".to_owned())
-        } else {
-            navigation.resolve(args, &session.config, &peers)
-        };
-        match config {
-            Ok(config) => {
-                let old = session.config.clone();
-                let result = tokio::select! {
-                    biased;
-                    () = cancel.notified() => Err("Connection switch cancelled".to_owned()),
-                    result = session.switch(config) => result.map_err(|e| crate::output::error_message(&e)),
-                };
-                if result.is_ok() {
-                    *previous = Some(old);
-                }
-                result
+    if !session.assistance_allowed() {
+        return Err("Connection switching is unavailable during MULTI, WATCH, subscriptions, or streaming".into());
+    }
+    let peers = if navigation.needs_peers(args) {
+        let discover_config = session.config.clone();
+        let mut task = tokio::task::spawn_blocking(move || {
+            crate::navigation::discover(&discover_config)
+        });
+        tokio::select! {
+            biased;
+            () = cancel.notified() => {
+                task.abort();
+                return Err("Connection switch cancelled".to_owned());
             }
-            Err(error) => Err(error),
+            result = &mut task => result.unwrap_or_default(),
         }
     } else {
-        Err("Connection switching is unavailable during MULTI, WATCH, subscriptions, or streaming".into())
+        Vec::new()
+    };
+    let config = if args == ["-"] || args == ["--all", "-"] {
+        previous
+            .clone()
+            .ok_or_else(|| "No previous connection".to_owned())?
+    } else {
+        navigation.resolve(args, &session.config, &peers)?
+    };
+    let old = session.config.clone();
+    let result = tokio::select! {
+        biased;
+        () = cancel.notified() => Err("Connection switch cancelled".to_owned()),
+        result = session.switch(config) => result.map_err(|e| crate::output::error_message(&e)),
+    };
+    if result.is_ok() {
+        *previous = Some(old);
     }
+    result
 }
 
 async fn execute_request(

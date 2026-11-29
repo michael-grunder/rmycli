@@ -66,7 +66,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   user without changing either store. It verifies the encrypted file by reading
   it back, sets `encrypt-auth = true`, and offers to delete the plaintext file.
 
+- Refactor the codebase for clarity, correctness, and performance: split the
+  interactive terminal module into `terminal/{mod,editor,render,tests}`, move
+  reply formatting into `output`, cache the bundled command catalog once per
+  process, remove redundant per-frame parsing and allocations across grammar
+  compilation, metadata lookup, prompt rendering, history search, and safe-read
+  projections, and reorganize `README.md` with a table of contents and clearer
+  sections for GitHub.
+
 ### Fixed
+
+- Preserve password-only (`default`) entries in the encrypted credential store
+  when adding named ACL accounts, matching plaintext storage behavior.
+- Drain and print session notices during `--scan`, track idle unsolicited
+  unsubscribe pushes in the worker, make cluster peer discovery during
+  `\connect` cancellable with Ctrl-C, check connection liveness after
+  post-redirect `CLIENT ID` probes, and avoid `i64` overflow when summing
+  multi-key size-hint counts.
+- Start PTY children in a fresh session in `tests/terminal_smoke.py` so local
+  smoke runs are unaffected by the caller's terminal width, and remove the
+  redundant `package.homepage` field from `Cargo.toml`.
 
 - Start the isolated cluster navigation fixture on Redis 8.12, which protects
   non-TLS cluster buses by default. Detect the setting for compatibility with
