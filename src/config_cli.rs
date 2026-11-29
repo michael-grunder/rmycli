@@ -257,6 +257,7 @@ impl SettingKey {
                 | "size-hint-refresh-ms"
                 | "scan-hint-refresh-ms",
             ]
+            | ["safe-reads", "threshold" | "batch-size"]
             | ["keys-hints", "count" | "tick-ms"]
             | ["navigation", "migrate-timeout-ms"] => Kind::Integer,
             ["save-auth"] => Kind::SaveAuth,
@@ -379,6 +380,13 @@ impl SettingKey {
                 "migrate-timeout-ms" => {
                     navigation.migrate_timeout_ms.to_string()
                 }
+                _ => unreachable!(),
+            });
+        }
+        if self.parts.first().is_some_and(|part| part == "safe-reads") {
+            return Ok(match self.parts[1].as_str() {
+                "threshold" => settings.safe_reads.threshold.to_string(),
+                "batch-size" => settings.safe_reads.batch_size.to_string(),
                 _ => unreachable!(),
             });
         }

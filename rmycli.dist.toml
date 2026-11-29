@@ -44,8 +44,9 @@ auto-cluster = true
 history-per-server = true
 
 # Action prefix: Ctrl+X, s toggles safe mode for one Redis command; Ctrl+X, S
-# toggles persistent safe mode. Safe mode currently only translates KEYS to
-# streaming SCAN. Type KEYS <pattern>, then Ctrl+X, s, Enter to use it once.
+# toggles persistent safe mode. KEYS uses SCAN; large set/hash reads use SSCAN/
+# HSCAN, and list/sorted-set rank reads use ordered pages (see [safe-reads]).
+# Type KEYS <pattern>, then Ctrl+X, s, Enter to use safe mode once.
 # Ctrl+X, c opens server navigation. Other keys or paste cancel the pending
 # prefix; keys keep their normal behavior. Safe mode survives editing and
 # completion. The prompt's {ctrl} indicator shows the prefix or safe-mode state.
@@ -185,6 +186,19 @@ prompt = "{color:cyan}{user}@{address}{database}{reset} {color:green}{ctrl}❯{r
 # are allowed and hide the prompt entirely. Templates do not execute shell
 # commands or expand environment variables. Conditional expressions, background
 # colors, text attributes, multiline prompts, and theme packs are not supported.
+
+# Safe execution thresholds, independent of completion and live reply hints.
+#   rmycli config set safe-reads.threshold 1000
+#   rmycli config set safe-reads.batch-size 256
+[safe-reads]
+# Native replies at/below this count; 0 scans/pages all nonempty supported reads.
+# Counts members, hash fields, or range elements, not bytes or milliseconds.
+# KEYS always uses SCAN. Unsupported commands/options execute unchanged.
+threshold = 10000
+# Rank page size, or SCAN-family COUNT hint (not a strict batch/byte limit).
+# LRANGE has no cursor: deep offsets can still block, and paging adds traversal.
+# Scans and pages are not snapshots; concurrent edits can omit/repeat entries.
+batch-size = 128
 
 [keys-hints]
 # Live KEYS estimates (default: true). size-hints = false also disables these.

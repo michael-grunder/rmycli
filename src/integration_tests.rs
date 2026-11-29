@@ -216,8 +216,13 @@ async fn alternate_keys_scans_selected_database_and_empty_batches() {
     for pattern in [b"foo:*".as_slice(), b"missing:*", b"foo:\0\xff*"] {
         workers
             .execution
-            .send(Execution::Scan {
-                pattern: pattern.to_vec(),
+            .send(Execution::Safe {
+                request: crate::safe_read::Request::new(
+                    &[b"KEYS".to_vec(), pattern.to_vec()],
+                    crate::safe_read::Settings::default(),
+                )
+                .unwrap()
+                .unwrap(),
                 cancelled: Arc::new(AtomicBool::new(false)),
             })
             .unwrap();
@@ -284,8 +289,13 @@ async fn alternate_keys_cancellation_and_state_guards_preserve_connection() {
     let cancelled = Arc::new(AtomicBool::new(false));
     workers
         .execution
-        .send(Execution::Scan {
-            pattern: b"*".to_vec(),
+        .send(Execution::Safe {
+            request: crate::safe_read::Request::new(
+                &[b"KEYS".to_vec(), b"*".to_vec()],
+                crate::safe_read::Settings::default(),
+            )
+            .unwrap()
+            .unwrap(),
             cancelled: Arc::clone(&cancelled),
         })
         .unwrap();
@@ -322,8 +332,13 @@ async fn alternate_keys_cancellation_and_state_guards_preserve_connection() {
         worker_command(&workers, start);
         workers
             .execution
-            .send(Execution::Scan {
-                pattern: b"*".to_vec(),
+            .send(Execution::Safe {
+                request: crate::safe_read::Request::new(
+                    &[b"KEYS".to_vec(), b"*".to_vec()],
+                    crate::safe_read::Settings::default(),
+                )
+                .unwrap()
+                .unwrap(),
                 cancelled: Arc::new(AtomicBool::new(false)),
             })
             .unwrap();
@@ -339,6 +354,439 @@ async fn alternate_keys_cancellation_and_state_guards_preserve_connection() {
         assert!(connected && !allowed);
         assert!(lines[0].contains("unavailable"));
         assert_eq!(worker_command(&workers, stop), ["OK"]);
+    }
+}
+
+fn expected_safe_items(native: Value, line: &str) -> Vec<Value> {
+    let mut expected = match native {
+        Value::Array(items) | Value::Set(items) => items,
+        Value::Map(pairs) => pairs
+            .into_iter()
+            .map(|(a, b)| Value::Array(vec![a, b]))
+            .collect(),
+        _ => panic!("unexpected native collection"),
+    };
+    if (line.starts_with("HGETALL") || line.contains("WITHSCORES"))
+        && expected
+            .first()
+            .is_some_and(|v| !matches!(v, Value::Array(_)))
+    {
+        expected = expected
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| Value::Array(p.to_vec()))
+            .collect();
+    }
+    expected
+}
+
+fn safe_read_fixture() -> RedisFixture {
+    let fixture = RedisFixture::new();
+    let mut connection = fixture.connection();
+    redis::cmd("SELECT")
+        .arg(2)
+        .query::<()>(&mut connection)
+        .unwrap();
+    let mut pipe = redis::pipe();
+    for n in 0..21 {
+        let member = format!("member:{n:02}\0").into_bytes();
+        pipe.cmd("SADD")
+            .arg(b"s\0\xff".as_slice())
+            .arg(&member)
+            .ignore();
+        pipe.cmd("HSET")
+            .arg("h")
+            .arg(&member)
+            .arg(b"same\0\xff".as_slice())
+            .ignore();
+        pipe.cmd("RPUSH").arg("l").arg(&member).ignore();
+        pipe.cmd("ZADD").arg("z").arg(n).arg(&member).ignore();
+    }
+    pipe.query::<()>(&mut connection).unwrap();
+    fixture
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn safe_collection_reads_and_ordered_pages_match_static_data() {
+    use crate::safe_read::{Request, Settings};
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = safe_read_fixture();
+    for protocol in
+        [redis::ProtocolVersion::RESP2, redis::ProtocolVersion::RESP3]
+    {
+        let mut config = fixture.config.clone();
+        config.info = config.info.clone().set_redis_settings(
+            config
+                .info
+                .redis_settings()
+                .clone()
+                .set_db(2)
+                .set_protocol(protocol),
+        );
+        let mut session = Session::open(config).await.unwrap();
+        for line in [
+            r"SMEMBERS s\x00\xff",
+            "HGETALL h",
+            "HKEYS h",
+            "HVALS h",
+            "LRANGE l 0 -1",
+            "LRANGE l -9 -2",
+            "LRANGE l 5 99",
+            "ZRANGE z 0 -1",
+            "ZRANGE z -9 -2 WITHSCORES",
+            "ZRANGE z 0 -1 REV WITHSCORES",
+            "ZREVRANGE z 0 -1 WITHSCORES",
+        ] {
+            let args = input::parse(line)
+                .words
+                .into_iter()
+                .map(|w| w.bytes)
+                .collect::<Vec<_>>();
+            let native = session.execute(&args).await.unwrap();
+            let mut streamed = Vec::new();
+            let request = Request::new(
+                &args,
+                Settings {
+                    threshold: 3,
+                    batch_size: 4,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            crate::safe_read::run(
+                &mut session,
+                &request,
+                &AtomicBool::new(false),
+                |_| {},
+                |items| {
+                    streamed.extend(items);
+                    true
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let mut expected = expected_safe_items(native.clone(), line);
+            if line.starts_with('H') || line.starts_with('S') {
+                expected.sort_by_cached_key(|v| format!("{v:?}"));
+                streamed.sort_by_cached_key(|v| format!("{v:?}"));
+            }
+            assert_eq!(streamed, expected, "{line} {protocol:?}");
+            // A small collection/range retains the original RESP reply shape.
+            let small = Request::new(
+                &args,
+                Settings {
+                    threshold: 100,
+                    batch_size: 4,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let mut direct = Vec::new();
+            crate::safe_read::run(
+                &mut session,
+                &small,
+                &AtomicBool::new(false),
+                |_| {},
+                |items| {
+                    direct.extend(items);
+                    true
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(direct, vec![native], "{line}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn safe_reads_cancel_between_pages_and_keep_session_state() {
+    use crate::safe_read::{Request, Settings};
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = RedisFixture::new();
+    let mut connection = fixture.connection();
+    for n in 0..1000 {
+        redis::cmd("RPUSH")
+            .arg("l")
+            .arg(n)
+            .query::<()>(&mut connection)
+            .unwrap();
+        redis::cmd("SADD")
+            .arg("s")
+            .arg(format!("member:{n}"))
+            .query::<()>(&mut connection)
+            .unwrap();
+    }
+    let mut session = Session::open(fixture.config.clone()).await.unwrap();
+    let id = session
+        .execute(&[b"CLIENT".to_vec(), b"ID".to_vec()])
+        .await
+        .unwrap();
+    for line in ["LRANGE l 0 -1", "SMEMBERS s"] {
+        let args = input::parse(line)
+            .words
+            .into_iter()
+            .map(|w| w.bytes)
+            .collect::<Vec<_>>();
+        let request = Request::new(
+            &args,
+            Settings {
+                threshold: 2,
+                batch_size: 3,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut batches = 0;
+        crate::safe_read::run(
+            &mut session,
+            &request,
+            &cancelled,
+            |_| {},
+            |items| {
+                assert_ne!(items, Vec::<Value>::new());
+                batches += 1;
+                cancelled.store(true, Ordering::Relaxed);
+                true
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(batches, 1);
+        // A pre-cancelled request cannot issue even its cardinality probe.
+        crate::safe_read::run(
+            &mut session,
+            &request,
+            &cancelled,
+            |_| {},
+            |_| panic!("cancelled output"),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            session
+                .execute(&[b"CLIENT".to_vec(), b"ID".to_vec()])
+                .await
+                .unwrap(),
+            id
+        );
+        for (start, end) in [("MULTI", "DISCARD"), ("WATCH l", "UNWATCH")] {
+            session
+                .execute(
+                    &start
+                        .split_whitespace()
+                        .map(|s| s.as_bytes().to_vec())
+                        .collect::<Vec<_>>(),
+                )
+                .await
+                .unwrap();
+            let error = crate::safe_read::run(
+                &mut session,
+                &request,
+                &AtomicBool::new(false),
+                |_| {},
+                |_| panic!("stateful output"),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("unavailable"));
+            assert_eq!(
+                session.execute(&[end.as_bytes().to_vec()]).await.unwrap(),
+                Value::Okay
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn safe_rank_reads_stop_on_shrink_and_do_not_chase_appends() {
+    use crate::safe_read::{Request, Settings};
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = safe_read_fixture();
+    let mut session = Session::open(fixture.config.clone()).await.unwrap();
+    execute(&mut session, "SELECT 2").await;
+    let mut connection = fixture.connection();
+    redis::cmd("SELECT")
+        .arg(2)
+        .query::<()>(&mut connection)
+        .unwrap();
+    for shrink in [false, true] {
+        let request = Request::new(
+            &[
+                b"LRANGE".to_vec(),
+                b"l".to_vec(),
+                b"0".to_vec(),
+                b"-1".to_vec(),
+            ],
+            Settings {
+                threshold: 1,
+                batch_size: 4,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut count = 0;
+        let mut batches = 0;
+        crate::safe_read::run(
+            &mut session,
+            &request,
+            &AtomicBool::new(false),
+            |_| {},
+            |items| {
+                count += items.len();
+                batches += 1;
+                if shrink {
+                    redis::cmd("DEL")
+                        .arg("l")
+                        .query::<()>(&mut connection)
+                        .unwrap();
+                } else {
+                    redis::cmd("RPUSH")
+                        .arg("l")
+                        .arg("new")
+                        .query::<()>(&mut connection)
+                        .unwrap();
+                }
+                true
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, if shrink { 4 } else { 21 });
+        assert_eq!(batches, if shrink { 2 } else { 6 });
+    }
+    for line in ["SMEMBERS missing", "HGETALL missing", "LRANGE missing 0 -1"] {
+        let args = input::parse(line)
+            .words
+            .into_iter()
+            .map(|w| w.bytes)
+            .collect::<Vec<_>>();
+        let request =
+            Request::new(&args, Settings::default()).unwrap().unwrap();
+        crate::safe_read::run(
+            &mut session,
+            &request,
+            &AtomicBool::new(false),
+            |_| {},
+            |items| {
+                assert_eq!(items, [Value::Array(vec![])]);
+                true
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    }
+    let request = Request::new(
+        &[b"SMEMBERS".to_vec(), b"h".to_vec()],
+        Settings::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let error = crate::safe_read::run(
+        &mut session,
+        &request,
+        &AtomicBool::new(false),
+        |_| {},
+        |_| panic!("wrong type"),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Some("WRONGTYPE"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn safe_probe_failures_never_fall_back_and_bounded_reads_need_no_probe() {
+    use crate::safe_read::{Request, Settings};
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = RedisFixture::new();
+    let mut connection = fixture.connection();
+    redis::cmd("RPUSH")
+        .arg("l")
+        .arg(&[1, 2, 3, 4, 5, 6])
+        .query::<()>(&mut connection)
+        .unwrap();
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg("limited")
+        .arg("on")
+        .arg("nopass")
+        .arg("~*")
+        .arg("+ping")
+        .arg("+lrange")
+        .arg("+smembers")
+        .arg("+hgetall")
+        .arg("+hello")
+        .arg("+client")
+        .query::<()>(&mut connection)
+        .unwrap();
+    let mut config = fixture.config.clone();
+    config.info = config.info.clone().set_redis_settings(
+        config
+            .info
+            .redis_settings()
+            .clone()
+            .set_username("limited")
+            .set_password(String::new()),
+    );
+    let mut session = Session::open(config).await.unwrap();
+    for line in ["LRANGE l 0 4", "LRANGE l -5 -1"] {
+        let args = input::parse(line)
+            .words
+            .into_iter()
+            .map(|w| w.bytes)
+            .collect::<Vec<_>>();
+        let request =
+            Request::new(&args, Settings::default()).unwrap().unwrap();
+        let mut items = Vec::new();
+        crate::safe_read::run(
+            &mut session,
+            &request,
+            &AtomicBool::new(false),
+            |_| {},
+            |batch| {
+                items.extend(batch);
+                true
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0], Value::Array(values) if values.len() == 5));
+    }
+    for line in ["LRANGE l 0 -1", "SMEMBERS s", "HGETALL h"] {
+        let args = input::parse(line)
+            .words
+            .into_iter()
+            .map(|w| w.bytes)
+            .collect::<Vec<_>>();
+        let request =
+            Request::new(&args, Settings::default()).unwrap().unwrap();
+        let error = crate::safe_read::run(
+            &mut session,
+            &request,
+            &AtomicBool::new(false),
+            |_| {},
+            |_| panic!("failed probe must not execute original command"),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), Some("NOPERM"));
     }
 }
 

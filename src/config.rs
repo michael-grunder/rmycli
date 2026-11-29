@@ -15,6 +15,7 @@ pub struct Settings {
     pub history_per_server: bool,
     #[serde(deserialize_with = "alternate_prefix")]
     pub alternate_prefix: char,
+    pub safe_reads: crate::safe_read::Settings,
     pub size_hints: bool,
     pub size_hint_threshold: u64,
     pub tick_ms: u64,
@@ -36,6 +37,7 @@ impl Default for Settings {
             auto_cluster: true,
             history_per_server: true,
             alternate_prefix: 'x',
+            safe_reads: crate::safe_read::Settings::default(),
             size_hints: true,
             size_hint_threshold: 10_000,
             tick_ms: 100,
@@ -129,6 +131,7 @@ impl Settings {
         let settings: Self = toml::from_str(source)
             .map_err(|error: toml::de::Error| error.message().to_owned())?;
         validate_resp(settings.resp)?;
+        settings.safe_reads.validate()?;
         if !settings.navigation.shortcut.is_ascii_lowercase() {
             return Err(
                 "navigation.shortcut must be a lowercase letter (a-z)".into()

@@ -467,6 +467,7 @@ pub struct Options {
     pub scan_refresh: Option<Duration>,
     pub prompt: Prompt,
     pub alternate_prefix: char,
+    pub safe_reads: crate::safe_read::Settings,
     pub theme: Theme,
     pub navigation: Arc<crate::navigation::Navigation>,
 }
@@ -956,9 +957,9 @@ impl App {
 
         let summary = self.listing.take().map(|cancelled| {
             if cancelled.load(Ordering::Relaxed) || !lines.is_empty() {
-                "(scan stopped; partial results)"
+                "(safe read stopped; partial results)"
             } else {
-                "(scan complete)"
+                "(safe read complete)"
             }
         });
         self.log(lines);
@@ -1337,7 +1338,8 @@ impl App {
         self.invalidate();
         if let Some(cancelled) = &self.listing {
             cancelled.store(true, Ordering::Relaxed);
-            self.status = "Stopping SCAN after the current request…".into();
+            self.status =
+                "Stopping safe read after the current request…".into();
         } else if self.mode == Mode::Subscribed {
             self.mode = Mode::Busy;
             self.status = "Unsubscribing…".into();
@@ -1640,11 +1642,19 @@ impl App {
             self.local_help(&args);
             return false;
         }
-        if (alternate || self.safe_mode != SafeMode::Off)
-            && args[0].eq_ignore_ascii_case(b"KEYS")
-        {
-            self.scan_command(args);
-            return false;
+        if alternate || self.safe_mode != SafeMode::Off {
+            match crate::safe_read::Request::new(&args, self.options.safe_reads)
+            {
+                Ok(Some(request)) => {
+                    self.safe_command(request);
+                    return false;
+                }
+                Err(error) => {
+                    self.status = error;
+                    return false;
+                }
+                Ok(None) => {}
+            }
         }
         if self.mode == Mode::Ready
             && !self.options.yes
@@ -1663,27 +1673,18 @@ impl App {
         false
     }
 
-    fn scan_command(&mut self, mut args: Vec<Vec<u8>>) {
-        if args.len() != 2 {
-            self.status = format!(
-                "Usage: KEYS <pattern> (Ctrl+{}, s, Enter to scan)",
-                self.options.alternate_prefix.to_ascii_uppercase()
-            );
-            return;
-        }
+    fn safe_command(&mut self, request: crate::safe_read::Request) {
         if self.mode != Mode::Ready {
             self.status =
-                    "Alternate KEYS is unavailable during MULTI, WATCH, or subscriptions"
-                        .into();
+                "Safe reads are unavailable during MULTI, WATCH, or subscriptions"
+                    .into();
             return;
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         self.listing = Some(Arc::clone(&cancelled));
-        self.start_execution(Execution::Scan {
-            pattern: args.remove(1),
-            cancelled,
-        });
-        self.status = "Scanning keys… Ctrl-C stops the scan".into();
+        self.start_execution(Execution::Safe { request, cancelled });
+        self.status =
+            "Safe read… Ctrl-C stops after the current request".into();
     }
 
     fn connect_command(&mut self, args: Vec<Vec<u8>>) {
@@ -1737,7 +1738,7 @@ impl App {
 
     fn start_execution(&mut self, request: Execution) {
         if self.safe_mode == SafeMode::Once
-            && matches!(&request, Execution::Run(_) | Execution::Scan { .. })
+            && matches!(&request, Execution::Run(_) | Execution::Safe { .. })
         {
             self.safe_mode = SafeMode::Off;
         }
@@ -1816,8 +1817,9 @@ impl App {
             "Tab / Shift-Tab: cycle; Enter: accept candidate (press again to execute)".into(),
             format!("Ctrl+{}, s / S: toggle safe mode for one command / until toggled off",
                 self.options.alternate_prefix.to_ascii_uppercase()),
-            format!("Ctrl+{}, s, Enter (or Ctrl+Enter) on KEYS <pattern>: stream SCAN batches; Ctrl-C stops without disconnecting",
+            format!("Ctrl+{}, s, Enter (or Ctrl+Enter): safe KEYS, set/hash reads, and list/sorted-set rank ranges; Ctrl-C stops without disconnecting",
                 self.options.alternate_prefix.to_ascii_uppercase()),
+            format!("Safe reads: native replies up to {} items; batches of {} above that (SCAN COUNT is a hint)", self.options.safe_reads.threshold, self.options.safe_reads.batch_size),
             format!("Ctrl+{}, {}: choose a server; Esc restores the draft", self.options.alternate_prefix.to_ascii_uppercase(), self.options.navigation.settings.shortcut),
             "\\connect (or \\c) [--all|--cluster] name|host:port|host port|-: switch server; - goes back".into(),
             "Ctrl-C while subscribed: UNSUBSCRIBE from all ordinary channels; keep the connection".into(),
@@ -2511,6 +2513,7 @@ mod tests {
                 yes: false,
                 history_per_server: true,
                 alternate_prefix: 'x',
+                safe_reads: crate::safe_read::Settings::default(),
                 size_hints: true,
                 size_hint_threshold: 10_000,
                 keys_hints: crate::config::KeysHints::default(),
@@ -2735,11 +2738,11 @@ mod tests {
             app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
             assert!(app.input_prompt().text.contains("[Safe]"));
             app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            let Execution::Scan { pattern, .. } = executed.try_recv().unwrap()
+            let Execution::Safe { request, .. } = executed.try_recv().unwrap()
             else {
                 panic!("expected alternate KEYS");
             };
-            assert_eq!(pattern, b"a b\0\xff*");
+            assert_eq!(request.args[1], b"a b\0\xff*");
             assert!(!app.prefix_pending);
             assert!(!app.input_prompt().text.contains("[Prefix]"));
             assert!(!app.input_prompt().text.contains("[Ctrl]"));
@@ -2823,7 +2826,7 @@ mod tests {
                 app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                 let request = executed.try_recv().unwrap();
                 if line.starts_with("KEYS") {
-                    assert!(matches!(request, Execution::Scan { .. }));
+                    assert!(matches!(request, Execution::Safe { .. }));
                 } else {
                     assert!(matches!(request, Execution::Run(_)));
                 }
@@ -2839,27 +2842,34 @@ mod tests {
     }
 
     #[test]
-    fn safe_mode_is_consumed_only_after_reply_confirmation() {
-        let (mut app, mut executed) = test_app();
-        app.safe_mode = SafeMode::Once;
-        for accept in [false, true] {
-            app.editor.line = "LRANGE list:a 0 -1".into();
+    fn safe_reads_use_worker_planning_instead_of_reply_confirmation() {
+        for line in [
+            "LRANGE list:a 0 -1",
+            "smembers set:a",
+            "HGETALL hash:a",
+            "HKEYS hash:a",
+            "HVALS hash:a",
+            "ZRANGE z:a 0 -1 WITHSCORES",
+            "ZREVRANGE z:a 0 -1",
+        ] {
+            let (mut app, mut executed) = test_app();
+            app.safe_mode = SafeMode::Once;
+            app.editor.line = line.into();
             app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            assert!(app.safe_mode == SafeMode::Once);
-            app.estimated(Some(1_000_000));
-            assert!(app.pending.confirmation.is_some());
-            assert!(executed.try_recv().is_err());
-            app.on_key(KeyEvent::new(
-                KeyCode::Char(if accept { 'y' } else { 'n' }),
-                KeyModifiers::NONE,
-            ));
-            if accept {
-                assert!(matches!(executed.try_recv(), Ok(Execution::Run(_))));
-                assert!(app.safe_mode == SafeMode::Off);
-            } else {
-                assert!(executed.try_recv().is_err());
-                assert!(app.safe_mode == SafeMode::Once);
-            }
+            let Execution::Safe { request, .. } = executed.try_recv().unwrap()
+            else {
+                panic!("expected safe read for {line}");
+            };
+            assert_eq!(
+                request.args,
+                input::parse(line)
+                    .words
+                    .into_iter()
+                    .map(|w| w.bytes)
+                    .collect::<Vec<_>>()
+            );
+            assert!(app.pending.args.is_none());
+            assert!(app.safe_mode == SafeMode::Off);
         }
     }
 
@@ -2979,14 +2989,12 @@ mod tests {
                     KeyModifiers::CONTROL,
                 ))
             );
-            let Execution::Scan {
-                pattern: actual,
-                cancelled,
-            } = executed.try_recv().unwrap()
+            let Execution::Safe { request, cancelled } =
+                executed.try_recv().unwrap()
             else {
                 panic!("expected alternate KEYS");
             };
-            assert_eq!(actual, pattern);
+            assert_eq!(request.args[1], pattern);
             assert!(!cancelled.load(Ordering::Relaxed));
             assert!(app.mode == Mode::Busy);
             assert_eq!(app.editor.line, "");
@@ -3295,7 +3303,7 @@ mod tests {
         let (mut app, mut executed) = test_app();
         app.editor.line = "KEYS *".into();
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
-        let Execution::Scan { cancelled, .. } = executed.try_recv().unwrap()
+        let Execution::Safe { cancelled, .. } = executed.try_recv().unwrap()
         else {
             panic!("expected alternate KEYS");
         };

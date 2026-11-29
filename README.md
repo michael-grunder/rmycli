@@ -9,7 +9,8 @@ The first interactive implementation is available. It connects to Redis,
 executes arbitrary commands, discovers the server's command catalog, shows
 syntax and argument help while editing, and completes keys using bounded,
 cancellable `SCAN` requests. It also estimates `LRANGE` replies before execution
-and shows live reply-size hints such as `[3 members]` while typing.
+and shows live reply-size hints such as `[3 members]` while typing. Opt-in safe
+mode streams key, set, and hash scans and pages large list/sorted-set rank reads.
 
 Common `redis-cli` connection, scripting, and output options are supported,
 including RESP3, cluster redirects, and interactive server switching.
@@ -778,7 +779,7 @@ Command names are restricted to the live catalog when `COMMAND` succeeds.
 | Ctrl+X, then c | Choose a server; Esc restores the draft |
 | Ctrl+X, then s | Toggle safe mode for the next Redis command (configurable prefix) |
 | Ctrl+X, then S | Toggle persistent safe mode until switched off |
-| Ctrl+Enter on `KEYS <pattern>` | Same alternate action on supporting terminals |
+| Ctrl+Enter | Safe execution for this command on supporting terminals |
 | Hold Ctrl (with modifier-event support) | Show `[Ctrl]` in the prompt |
 | Escape | Close the popup or cancel discovery/confirmation |
 | Left / Right, Home / End, Ctrl-A / Ctrl-E | Move the cursor |
@@ -789,7 +790,7 @@ Command names are restricted to the live catalog when `COMMAND` succeeds.
 | PageUp / PageDown, Up / Down with help open | Scroll the help panel |
 | Enter with help open | Close help without submitting input |
 | `CLEAR`, Ctrl-L | Clear the screen locally without sending a Redis command |
-| Ctrl-C | Stop alternate `KEYS` scanning; send `UNSUBSCRIBE` while subscribed; close an executing/streaming connection; otherwise exit |
+| Ctrl-C | Stop a safe read after the current request; send `UNSUBSCRIBE` while subscribed; close an executing/streaming connection; otherwise exit |
 | Ctrl-D, `\quit`, `\q`, `QUIT`, `EXIT` | Exit |
 | `HELP command`, `HELP @group` | Full command help or commands in a group |
 | `HELP`, `\help` | Open editor help and connection details |
@@ -853,18 +854,74 @@ binding or terminal shortcut that intercepts Ctrl-R can still prevent delivery.
 Experiment with `KEYS *` or `KEYS foo:*` followed by **Ctrl+X, then s, then Enter**
 to stream keys using `SCAN` until cursor zero. The pattern passes through
 unchanged:
-`KEYS foo:*` uses `SCAN ... MATCH foo:* COUNT 128`. Empty batches do not stop
-iteration. Output is streamed with bounded buffering; duplicates are possible
+`KEYS foo:*` uses `SCAN ... MATCH foo:* COUNT 128` by default. Empty batches do
+not stop iteration. Output uses bounded buffering; duplicates are possible
 and the listing is not a snapshot. It covers the current database on the
 connected node, without completion budgets or a unique-key-count claim.
 
 **Ctrl-C stops further iterations without exiting or disconnecting.** Any
 in-flight request finishes first; buffered keys are discarded, and the output
 is labeled partial. You can then run another command on the same connection.
-Safe-mode `KEYS` is unavailable during MULTI, WATCH, or streaming sessions.
-With safe mode off, normal Enter still sends `KEYS` directly. Safe mode currently
-only translates `KEYS`; other commands execute normally. Translations such as
-`SMEMBERS` to `SSCAN` are not implemented yet.
+Safe reads are unavailable during MULTI, WATCH, or streaming sessions.
+With safe mode off, normal Enter sends commands unchanged.
+
+Safe execution uses a shared planner with these strategies:
+
+| Command | Small read | Large read |
+| --- | --- | --- |
+| `KEYS pattern` | Always scan | `SCAN MATCH pattern` |
+| `SMEMBERS key` | Native reply after `SCARD` | `SSCAN` |
+| `HGETALL key` | Native reply after `HLEN` | `HSCAN`, keeping each field/value pair together |
+| `HKEYS key` / `HVALS key` | Native reply after `HLEN` | `HSCAN`, projecting fields / values |
+| `LRANGE key start stop` | Native reply | Ordered `LRANGE` pages |
+| Rank-based `ZRANGE` / `ZREVRANGE` | Native reply | Ordered rank pages, preserving `REV` and `WITHSCORES` |
+
+Configure the threshold and batch size independently of completion budgets,
+reply warnings, and live hints:
+
+```toml
+[safe-reads]
+# Native replies at/below this count; 0 scans/pages all nonempty reads.
+threshold = 10000
+# Items per rank page; COUNT work hint for scans, not a hard limit.
+batch-size = 128
+```
+
+Use `rmycli config set safe-reads.threshold 1000` or
+`rmycli config set safe-reads.batch-size 256`; restart to load changes.
+The threshold counts members, hash fields, or requested range elements, not
+bytes or milliseconds. Probes are estimates: data can change before execution.
+A failed probe or replacement command reports an error and never silently
+falls back to an unbounded read. Small reads keep their native reply shape;
+large reads stream individual items or associated pairs. JSON/CSV output is
+formatted per item or pair, not as one aggregate collection.
+
+Range planning considers the requested slice, not just the collection size.
+`LRANGE list 0 4` and short tail ranges can skip `LLEN`; `LRANGE list 0 -1`
+uses `LLEN` to choose native execution or paging. Sorted-set rank reads use
+`ZCARD` when bounds need the length. Negative indexes and inclusive stops are
+resolved against the initial length for paging. Rank order and scores are
+preserved; unordered `ZSCAN` is not a replacement for `ZRANGE`.
+
+**Lists have no scan cursor.** Paging `LRANGE` bounds each reply and gives
+Ctrl+C a chance to stop between requests, but Redis still traverses to each
+offset. Deep slices may block even with a small reply; repeatedly paging a
+large list can increase total work substantially. rmycli prints a notice for
+paged list reads and estimated deep traversals. This mode is not a latency or
+byte-size guarantee. See [Redis's LRANGE complexity documentation][lrange].
+
+Scans may return duplicates, empty intermediate batches, or more entries than
+`COUNT`. Pagination and scans are not snapshots: concurrent edits may omit or
+repeat entries. Paging stops at the initial range end or a short page, so an
+appending producer cannot keep a rank read running indefinitely. Ctrl+C stops
+all safe reads after the in-flight request, discards buffered output, labels
+results partial, and retains the connection.
+
+Other commands and unsupported range forms (`BYSCORE`, `BYLEX`, `LIMIT`)
+execute unchanged. These translations apply only to interactive safe execution;
+batch/noninteractive commands keep their existing behavior.
+
+[lrange]: https://redis.io/docs/latest/commands/lrange/
 
 Ctrl+X is an action prefix: release it, then press an action key. The prompt's
 `{ctrl}` field shows `[Prefix]` while waiting:
@@ -902,7 +959,7 @@ restores Ctrl+X. Restart rmycli after editing. Values are case-insensitive
 `Ctrl+<letter>` chords. Existing editor shortcuts and terminal aliases
 (A, C, D, E, H, I, J, K, L, M, R, U) are reserved.
 
-Ctrl+Enter remains available and requires a terminal that distinguishes it from
+Ctrl+Enter requests safe execution and requires a terminal that distinguishes it from
 Enter. The editor requests the Kitty keyboard protocol, including modifier
 presses and releases.
 With safe mode off and no prefix pending, holding either Ctrl key changes
@@ -913,8 +970,8 @@ for typing case-sensitive keys. Ctrl+Enter with a popup open only accepts the
 candidate; release events never submit commands.
 
 Terminals or multiplexers without this support may send plain Enter for both,
-which executes ordinary `KEYS` when safe mode is off. They may also omit Ctrl presses and
-releases, so the held-key indicator cannot work there. Ctrl chords other than
+which executes commands normally when safe mode is off. They may also omit
+Ctrl presses and releases, so the held-key indicator cannot work there. Ctrl chords other than
 the configured prefix do not turn on the indicator, since their releases may
 never be reported.
 

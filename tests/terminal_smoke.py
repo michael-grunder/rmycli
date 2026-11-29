@@ -527,6 +527,44 @@ def navigation_smoke(directory, source_socket, terminals):
         server.wait(timeout=5)
 
 
+def safe_reads_smoke(directory, socket, redis, terminals):
+    """Exercise worker planning, projections, and prompt state in the real UI."""
+    settings = Path(directory) / "safe-reads.toml"
+    settings.write_text("[safe-reads]\nthreshold = 2\nbatch-size = 2\n")
+    redis("RPUSH", "safe:list", "alpha", "beta", "gamma", "delta", "epsilon")
+    redis("SADD", "safe:set", "one", "two", "three")
+    redis("HSET", "safe:hash", "field-a", "value-a", "field-b", "value-b", "field-c", "value-c")
+    redis("ZADD", "safe:sorted", "1", "first", "2", "second", "3", "third")
+    terminal = Terminal(socket, "-3", "--config", str(settings))
+    terminals.append(terminal)
+    terminal.send(b"\x18S")
+    terminal.expect("[Safe:sticky]")
+    for command, expected in [
+        ("LRANGE safe:list 0 1", ['1) "alpha"', '2) "beta"']),
+        ("LRANGE safe:list 0 -1", ['"alpha"', '"epsilon"', "no scan cursor"]),
+        ("SMEMBERS safe:set", ['"one"', '"two"', '"three"']),
+        ("HGETALL safe:hash", ['"field-a"', '"value-a"', '"field-c"', '"value-c"']),
+        ("HKEYS safe:hash", ['"field-a"', '"field-c"']),
+        ("HVALS safe:hash", ['"value-a"', '"value-c"']),
+        ("ZRANGE safe:sorted 0 -1 REV WITHSCORES", ['"third"', '"first"']),
+    ]:
+        terminal.send(command.encode() + b"\r")
+        terminal.expect("(safe read complete)")
+        for text in expected:
+            terminal.expect(text)
+        terminal.expect_frame(lambda f: f.row(f.y) == f"default@{socket} [Safe:sticky]❯",
+                              "safe mode persists after the read")
+        assert b"Continue?" not in terminal.data
+        if command.startswith("HKEYS"):
+            assert b'"value-a"' not in terminal.data
+        if command.startswith("HVALS"):
+            assert b'"field-a"' not in terminal.data
+    terminal.send(b"\x18S")
+    terminal.expect_frame(lambda f: f.row(f.y) == f"default@{socket} ❯", "safe mode off")
+    terminal.close()
+    terminals.remove(terminal)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="rmycli-terminal-", dir="/tmp") as directory:
         settings_path = Path(directory) / "preview.toml"
@@ -623,6 +661,7 @@ def main():
             assert not re.search(rb"\x1b\[(?:3[0-9]|9[0-7])(?:;[0-9]+)*m", plain.screen_data)
 
             tmux_history(socket, directory, redis)
+            safe_reads_smoke(directory, socket, redis, terminals)
 
             history = Terminal(socket)
             terminals.append(history)

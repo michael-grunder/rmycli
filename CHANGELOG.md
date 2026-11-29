@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Extend interactive safe mode to `SMEMBERS`, `HGETALL`, `HKEYS`, `HVALS`,
+  `LRANGE`, and rank-based `ZRANGE` / `ZREVRANGE`. A shared strategy planner
+  keeps small reads native, scans large sets/hashes, and pages ordered ranges
+  while retaining field/value pairs and scores. Configure `safe-reads.threshold`
+  (default 10,000 items) and `safe-reads.batch-size` (default 128).
+- Skip size probes for provably bounded short ranges; resolve negative range
+  bounds against the initial length when paging. Failed probes do not fall
+  back to large reads. Ctrl+C cancels safe reads between requests and retains
+  the connection. Paged/deep list reads explain their remaining traversal cost;
+  lists have no scan cursor and paging is not a latency guarantee.
+
 - Switch servers interactively with `\connect` / `\c`, or Ctrl+X then c.
   Complete named instances, cluster peers, saved endpoints, and visited servers;
   enter arbitrary host/port targets or `-` to return to the previous connection.
@@ -41,8 +52,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Ctrl+X now waits for an action: `s` toggles safe mode for one Redis command,
   `S` toggles persistent safe mode, and `c` still opens server selection.
   The prompt distinguishes `[Prefix]`, `[Safe]`, and `[Safe:sticky]`.
-  One-command mode survives editing and completion; safe mode currently only
-  translates `KEYS` to streaming `SCAN`. Ctrl+X then Enter no longer enables
+  One-command mode survives editing and completion. Ctrl+X then Enter no longer enables
   alternate execution; Ctrl+Enter remains available. The configurable
   `navigation.shortcut` now reserves `s` for safe mode.
 

@@ -16,6 +16,7 @@ mod metadata;
 mod navigation;
 mod output;
 mod prompt;
+mod safe_read;
 mod scan;
 mod secret;
 mod session;
@@ -177,6 +178,7 @@ fn terminal_options(
         yes: options.yes,
         history_per_server: settings.history_per_server,
         alternate_prefix: settings.alternate_prefix,
+        safe_reads: settings.safe_reads,
         size_hints: settings.size_hints,
         size_hint_threshold: settings.size_hint_threshold,
         keys_hints: settings.keys_hints,

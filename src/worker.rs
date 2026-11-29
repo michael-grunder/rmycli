@@ -13,8 +13,8 @@ use crate::session::{Config, Session};
 
 pub enum Execution {
     Run(Vec<Vec<u8>>),
-    Scan {
-        pattern: Vec<u8>,
+    Safe {
+        request: crate::safe_read::Request,
         cancelled: Arc<AtomicBool>,
     },
     Connect {
@@ -601,7 +601,7 @@ async fn execution_loop(
             return;
         };
         match request {
-            request @ (Execution::Run(_) | Execution::Scan { .. }) => {
+            request @ (Execution::Run(_) | Execution::Safe { .. }) => {
                 if !listening {
                     listening = reconnect(&mut session, events, &mut id).await;
                     auth_revision = session.auth_revision;
@@ -728,11 +728,22 @@ async fn execute_request(
             .execute_with_push(&args, push)
             .await
             .map(|reply| output.lines(&reply)),
-        Execution::Scan { pattern, cancelled } => {
-            scan_keys(session, &pattern, &cancelled, events, push)
-                .await
-                .map(|()| Vec::new())
-        }
+        Execution::Safe { request, cancelled } => crate::safe_read::run(
+            session,
+            &request,
+            &cancelled,
+            push,
+            |items| {
+                let lines =
+                    items.iter().flat_map(|item| output.lines(item)).collect();
+                events.send(Event::Output(lines)).is_ok()
+            },
+            |message| {
+                let _ = events.send(Event::Output(vec![message.into()]));
+            },
+        )
+        .await
+        .map(|()| Vec::new()),
         Execution::Reconnect
         | Execution::Auth(_)
         | Execution::Connect { .. } => unreachable!(),
@@ -775,49 +786,4 @@ fn executed(
         client_id,
         connected,
     }
-}
-
-async fn scan_keys(
-    session: &mut Session,
-    pattern: &[u8],
-    cancelled: &AtomicBool,
-    events: &SyncSender<Event>,
-    mut push: impl FnMut(&Value),
-) -> redis::RedisResult<()> {
-    if !session.assistance_allowed() {
-        return Err(redis::RedisError::from((
-            redis::ErrorKind::Client,
-            "Alternate KEYS is unavailable during MULTI, WATCH, or streaming",
-        )));
-    }
-    let mut cursor = 0_u64;
-    while !cancelled.load(Ordering::Relaxed) {
-        let args = [
-            b"SCAN".to_vec(),
-            cursor.to_string().into_bytes(),
-            b"MATCH".to_vec(),
-            pattern.to_vec(),
-            b"COUNT".to_vec(),
-            b"128".to_vec(),
-        ];
-        let reply = session.execute_with_push(&args, &mut push).await?;
-        let (next, keys): (u64, Vec<Vec<u8>>) = redis::from_redis_value(reply)?;
-        if cancelled.load(Ordering::Relaxed) {
-            break;
-        }
-        let lines = keys
-            .into_iter()
-            .flat_map(|key| {
-                session.config.output.lines(&Value::BulkString(key))
-            })
-            .collect();
-        if events.send(Event::Output(lines)).is_err() {
-            break;
-        }
-        cursor = next;
-        if cursor == 0 {
-            return Ok(());
-        }
-    }
-    Ok(())
 }
