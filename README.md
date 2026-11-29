@@ -393,7 +393,7 @@ Restart an open shell to load changes. Named placeholders are case sensitive:
 | `{db}` | Current database number, including zero |
 | `{database}` | `[N]` for a nonzero database, otherwise empty |
 | `{transport}` | `redis`, `rediss`, or `unix` |
-| `{ctrl}` | `[Prefix]` while awaiting an action, `[Safe]` for one command, `[Safe:sticky]` for persistent safe mode; otherwise `[Ctrl]` while Ctrl is held with modifier-event support |
+| `{ctrl}` | `[Prefix]` while awaiting an action, `[safe]` for safe mode (italic for persistent mode); otherwise `[Ctrl]` while Ctrl is held with modifier-event support |
 | `{color:cyan}` | Set foreground color for following prompt text |
 | `{reset}` | Restore the terminal's default foreground color |
 
@@ -926,8 +926,8 @@ batch/noninteractive commands keep their existing behavior.
 Ctrl+X is an action prefix: release it, then press an action key. The prompt's
 `{ctrl}` field shows `[Prefix]` while waiting:
 
-- `s` toggles safe mode for the next Redis command, shown as `[Safe]`.
-- `S` toggles persistent safe mode, shown as `[Safe:sticky]`, until toggled off
+- `s` toggles safe mode for the next Redis command, shown as `[safe]`.
+- `S` toggles persistent safe mode, shown as italic `[safe]`, until toggled off
   or rmycli exits. This is session state, not a saved configuration setting.
 - The configured navigation key (`c` by default) opens server selection.
 

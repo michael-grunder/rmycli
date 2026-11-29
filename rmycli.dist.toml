@@ -130,8 +130,8 @@ prompt = "{color:cyan}{user}@{address}{database}{reset} {color:green}{ctrl}❯{r
 #   {db}         Current database number, INCLUDING zero: 0, 1, 2, ...
 #   {database}   Optional bracketed suffix: empty for db 0, otherwise [1], [2]...
 #   {transport}  "redis" for TCP, "rediss" for TLS, or "unix" for sockets.
-#   {ctrl}       "[Prefix]" while waiting for an action, "[Safe]" for one command,
-#                "[Safe:sticky]" for persistent safe mode; otherwise "[Ctrl]"
+#   {ctrl}       "[Prefix]" while waiting for an action, "[safe]" for safe mode
+#                (italic for persistent mode); otherwise "[Ctrl]"
 #                while Ctrl is held (requires modifier events). Omit to hide it;
 #                shortcuts still work. Command echoes omit the indicator.
 #

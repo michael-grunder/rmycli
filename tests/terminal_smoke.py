@@ -458,17 +458,17 @@ def tmux_history(socket, directory, redis):
         keys("C-x")
         expect(f"default@{socket} [Prefix]❯ KEYS tmux-prefix:*")
         keys("s")
-        expect(f"default@{socket} [Safe]❯ KEYS tmux-prefix:*")
+        expect(f"default@{socket} [safe]❯ KEYS tmux-prefix:*")
         keys("Enter")
         expect('"tmux-prefix:one"')
         pane = run("capture-pane", "-p", "-t", "history:0.0")
         assert '"tmux-prefix:one"' in pane.splitlines(), "expected streamed SCAN output"
         expect(f"default@{socket} ❯")
         keys("C-x", "S")
-        expect(f"default@{socket} [Safe:sticky]❯")
+        expect(f"default@{socket} [safe]❯")
         text("PING")
         keys("Enter")
-        expect("PONG", f"default@{socket} [Safe:sticky]❯")
+        expect("PONG", f"default@{socket} [safe]❯")
         keys("C-x", "S")
         text("GET safe-mode-off")
         expect(f"default@{socket} ❯ GET safe-mode-off")
@@ -538,7 +538,7 @@ def safe_reads_smoke(directory, socket, redis, terminals):
     terminal = Terminal(socket, "-3", "--config", str(settings))
     terminals.append(terminal)
     terminal.send(b"\x18S")
-    terminal.expect("[Safe:sticky]")
+    terminal.expect("[safe]")
     for command, expected in [
         ("LRANGE safe:list 0 1", ['1) "alpha"', '2) "beta"']),
         ("LRANGE safe:list 0 -1", ['"alpha"', '"epsilon"', "no scan cursor"]),
@@ -552,7 +552,7 @@ def safe_reads_smoke(directory, socket, redis, terminals):
         terminal.expect("(safe read complete)")
         for text in expected:
             terminal.expect(text)
-        terminal.expect_frame(lambda f: f.row(f.y) == f"default@{socket} [Safe:sticky]❯",
+        terminal.expect_frame(lambda f: f.row(f.y) == f"default@{socket} [safe]❯",
                               "safe mode persists after the read")
         assert b"Continue?" not in terminal.data
         if command.startswith("HKEYS"):

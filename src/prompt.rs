@@ -23,7 +23,7 @@ enum Part {
 #[derive(Default)]
 pub struct Rendered {
     pub text: String,
-    pub colors: Vec<(Range<usize>, Color)>,
+    pub styles: Vec<(Range<usize>, Color, bool)>,
 }
 
 impl Default for Prompt {
@@ -100,7 +100,12 @@ impl Prompt {
         &self.source
     }
 
-    pub fn render(&self, info: &ConnectionInfo, indicator: &str) -> Rendered {
+    pub fn render(
+        &self,
+        info: &ConnectionInfo,
+        indicator: &str,
+        italic_indicator: bool,
+    ) -> Rendered {
         let mut rendered = Rendered::default();
         let mut color = Color::Reset;
         for part in &self.parts {
@@ -118,13 +123,17 @@ impl Prompt {
                 .text
                 .push_str(&crate::input::escape_controls(&text));
             let end = rendered.text.len();
+            let italic = italic_indicator
+                && matches!(part, Part::Field(name) if name == "ctrl");
             if start != end {
-                if let Some((range, previous)) = rendered.colors.last_mut()
+                if let Some((range, previous, previous_italic)) =
+                    rendered.styles.last_mut()
                     && *previous == color
+                    && *previous_italic == italic
                 {
                     range.end = end;
                 } else {
-                    rendered.colors.push((start..end, color));
+                    rendered.styles.push((start..end, color, italic));
                 }
             }
         }
@@ -175,21 +184,21 @@ mod tests {
             .into_connection_info()
             .unwrap();
         assert_eq!(
-            prompt.render(&info, "[Ctrl]").text,
+            prompt.render(&info, "[Ctrl]", false).text,
             "{alice} rediss localhost:6380 localhost 6380 2[2][Ctrl]"
         );
         let info = info.set_redis_settings(
             redis::RedisConnectionInfo::default().set_username("{db}\x1b[2J"),
         );
         assert_eq!(
-            prompt.render(&info, "").text,
+            prompt.render(&info, "", false).text,
             "{{db}\\u{1b}[2J} rediss localhost:6380 localhost 6380 0"
         );
         let socket = ConnectionAddr::Unix("/tmp/redis.sock".into())
             .into_connection_info()
             .unwrap();
         assert_eq!(
-            prompt.render(&socket, "").text,
+            prompt.render(&socket, "", false).text,
             "{default} unix /tmp/redis.sock /tmp/redis.sock  0"
         );
     }
@@ -201,10 +210,10 @@ mod tests {
             "{color:#12abef}你{color:ansi_(117)}❯{reset} ".to_owned(),
         )
         .unwrap()
-        .render(&info, "");
+        .render(&info, "", false);
         assert_eq!(rendered.text, "你❯ ");
         assert_eq!(
-            rendered.colors,
+            rendered.styles,
             vec![
                 (
                     0..3,
@@ -212,14 +221,15 @@ mod tests {
                         r: 18,
                         g: 171,
                         b: 239
-                    }
+                    },
+                    false
                 ),
-                (3..6, Color::AnsiValue(117)),
-                (6..7, Color::Reset),
+                (3..6, Color::AnsiValue(117), false),
+                (6..7, Color::Reset, false),
             ]
         );
         assert_eq!(
-            Prompt::default().render(&info, "").text,
+            Prompt::default().render(&info, "", false).text,
             "default@localhost:6379 ❯ "
         );
     }
@@ -245,7 +255,7 @@ mod tests {
             assert_eq!(
                 Prompt::try_from(source.to_owned())
                     .unwrap()
-                    .render(&info, "[Ctrl]")
+                    .render(&info, "[Ctrl]", false)
                     .text,
                 expected
             );

@@ -667,7 +667,7 @@ fn run_app(app: &mut App) -> io::Result<()> {
                                     "{}{}",
                                     app.options
                                         .prompt
-                                        .render(&app.config.info, "")
+                                        .render(&app.config.info, "", false)
                                         .text,
                                     app.editor.line
                                 ),
@@ -1745,7 +1745,10 @@ impl App {
         self.editor.remember();
         self.log([format!(
             "{}{}",
-            self.options.prompt.render(&self.config.info, "").text,
+            self.options
+                .prompt
+                .render(&self.config.info, "", false)
+                .text,
             if history::persistable(&self.editor.line) {
                 self.editor.line.as_str()
             } else {
@@ -1852,22 +1855,30 @@ impl App {
     fn input_prompt(&self) -> Rendered {
         let indicator = if self.prefix_pending {
             "[Prefix]"
-        } else if self.safe_mode == SafeMode::Once {
-            "[Safe]"
-        } else if self.safe_mode == SafeMode::Sticky {
-            "[Safe:sticky]"
+        } else if self.safe_mode != SafeMode::Off {
+            "[safe]"
         } else if self.control_keys.contains(&true) {
             "[Ctrl]"
         } else {
             ""
         };
+        let italic = !self.prefix_pending && self.safe_mode == SafeMode::Sticky;
         if self.history_search.is_some() {
             return Rendered {
                 text: format!("history{indicator}> "),
-                ..Rendered::default()
+                styles: if italic {
+                    vec![
+                        (0..7, Color::Reset, false),
+                        (7..7 + indicator.len(), Color::Reset, true),
+                    ]
+                } else {
+                    vec![]
+                },
             };
         }
-        self.options.prompt.render(&self.config.info, indicator)
+        self.options
+            .prompt
+            .render(&self.config.info, indicator, italic)
     }
 
     fn hint_color(&self, line: &str) -> Color {
@@ -2047,14 +2058,17 @@ fn draw_input(
 ) -> io::Result<()> {
     queue!(out, cursor::MoveTo(0, u16::try_from(row).unwrap_or(0)))?;
     let mut printed = 0;
-    for (range, color) in &prompt.colors {
+    for (range, color, italic) in &prompt.styles {
         let end = range.end.saturating_sub(start).min(line.len());
         if end > printed {
-            queue!(
-                out,
-                SetForegroundColor(*color),
-                Print(&line[printed..end])
-            )?;
+            queue!(out, SetForegroundColor(*color))?;
+            if *italic {
+                queue!(out, SetAttribute(Attribute::Italic))?;
+            }
+            queue!(out, Print(&line[printed..end]))?;
+            if *italic {
+                queue!(out, SetAttribute(Attribute::NoItalic))?;
+            }
             printed = end;
         }
     }
@@ -2153,7 +2167,7 @@ mod tests {
             assert_eq!(
                 Prompt::try_from("{user}@{address}{database}> ".to_owned())
                     .unwrap()
-                    .render(&url.into_connection_info().unwrap(), "")
+                    .render(&url.into_connection_info().unwrap(), "", false)
                     .text,
                 expected
             );
@@ -2164,7 +2178,7 @@ mod tests {
         assert_eq!(
             Prompt::try_from("{user}@{address}{database}> ".to_owned())
                 .unwrap()
-                .render(&socket, "")
+                .render(&socket, "", false)
                 .text,
             "default@/tmp/redis.sock> "
         );
@@ -2181,7 +2195,7 @@ mod tests {
         let template = "{color:cyan}你{color:green}❯ ";
         let prompt = Prompt::try_from(template.to_owned())
             .unwrap()
-            .render(&info, "");
+            .render(&info, "", false);
         let text = format!("{}abcd", prompt.text);
         for (width, expected, expected_column, expected_color) in [
             (9, "你❯ abcd", 8, Color::Cyan),
@@ -2736,7 +2750,7 @@ mod tests {
                 assert!(app.prefix_pending);
             }
             app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
-            assert!(app.input_prompt().text.contains("[Safe]"));
+            assert!(app.input_prompt().text.contains("[safe]"));
             app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             let Execution::Safe { request, .. } = executed.try_recv().unwrap()
             else {
@@ -2797,6 +2811,69 @@ mod tests {
     }
 
     #[test]
+    fn safe_indicator_italics_follow_state_and_survive_clipping() {
+        let (mut app, _executed) = test_app();
+        app.options.prompt =
+            Prompt::try_from("[safe]你{ctrl}❯{ctrl}".to_owned()).unwrap();
+        for history in [false, true] {
+            if history {
+                app.prefix_pending = false;
+                app.on_key(KeyEvent::new(
+                    KeyCode::Char('r'),
+                    KeyModifiers::CONTROL,
+                ));
+            }
+            for mode in [SafeMode::Off, SafeMode::Once, SafeMode::Sticky] {
+                app.safe_mode = mode;
+                for prefix in [false, true] {
+                    app.prefix_pending = prefix;
+                    let prompt = app.input_prompt();
+                    let ranges = prompt
+                        .styles
+                        .iter()
+                        .filter(|(_, _, italic)| *italic)
+                        .map(|(range, _, _)| range.clone())
+                        .collect::<Vec<_>>();
+                    let expected = if mode != SafeMode::Sticky || prefix {
+                        vec![]
+                    } else if history {
+                        std::iter::once(7..13).collect()
+                    } else {
+                        vec![9..15, 18..24]
+                    };
+                    assert_eq!(ranges, expected);
+                    for range in &ranges {
+                        assert_eq!(&prompt.text[range.clone()], "[safe]");
+                    }
+                    let text = format!("{}GET key", prompt.text);
+                    for width in 1..=40 {
+                        let (line, _, start) =
+                            viewport(&text, text.len(), width);
+                        let mut out = Vec::new();
+                        draw_input(&mut out, 0, &line, start, &prompt).unwrap();
+                        let out = String::from_utf8(out).unwrap();
+                        let visible = ranges
+                            .iter()
+                            .filter(|range| range.end > start)
+                            .count();
+                        assert_eq!(out.matches("\x1b[3m").count(), visible);
+                        assert_eq!(out.matches("\x1b[23m").count(), visible);
+                        for range in &ranges {
+                            if range.end > start {
+                                let indicator =
+                                    &text[range.start.max(start)..range.end];
+                                assert!(out.contains(&format!(
+                                    "\x1b[3m{indicator}\x1b[23m"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn safe_mode_toggles_and_sticky_mode_survives_commands() {
         let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
         let once = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
@@ -2819,7 +2896,7 @@ mod tests {
                 assert_eq!(app.editor.line, "GET a");
                 assert!(executed.try_recv().is_err());
             }
-            assert!(app.input_prompt().text.contains("[Safe:sticky]"));
+            assert!(app.input_prompt().text.contains("[safe]"));
             for line in ["KEYS *", "GET a", "KEYS foo:*"] {
                 app.mode = Mode::Ready;
                 app.editor.line = line.into();

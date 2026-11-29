@@ -51,7 +51,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Ctrl+X now waits for an action: `s` toggles safe mode for one Redis command,
   `S` toggles persistent safe mode, and `c` still opens server selection.
-  The prompt distinguishes `[Prefix]`, `[Safe]`, and `[Safe:sticky]`.
+  The prompt shows `[Prefix]` while waiting and compact `[safe]` for either
+  safe mode, italicized when persistent.
   One-command mode survives editing and completion. Ctrl+X then Enter no longer enables
   alternate execution; Ctrl+Enter remains available. The configurable
   `navigation.shortcut` now reserves `s` for safe mode.
